@@ -8,6 +8,9 @@
  *   ca    = /data/p2f/ca.pem            (optional, HTTPS: trust this CA
  *                                        instead of the built-in bundle)
  *   dns   = 192.168.1.1                 (optional: DNS server for host names)
+ *   wireguard = /data/p2f/wg.conf       (optional: reach the server through
+ *                                        a WireGuard tunnel; a wg-quick
+ *                                        style file with one [Peer])
  *
  * Controls:
  *   Up/Down  move     Left/Right  page     X  open folder / queue file
@@ -30,6 +33,7 @@
 
 #include "gfx.h"
 #include "p2f.h"
+#include "wg_tunnel.h"
 
 #define APP_DIR     "/data/p2f"
 #define CONFIG_PATH APP_DIR "/config.ini"
@@ -51,7 +55,7 @@
 /* ---- Config and log --------------------------------------------------- */
 
 static char cfg_url[512], cfg_token[256], cfg_dest[512] = APP_DIR "/downloads";
-static char cfg_ca[512], cfg_dns[64];
+static char cfg_ca[512], cfg_dns[64], cfg_wg[512];
 
 static void trim(char *s)
 {
@@ -82,7 +86,10 @@ static int load_config(void)
                   "# HTTPS with a private CA or a self-signed certificate:\n"
                   "# ca  = " APP_DIR "/ca.pem\n"
                   "# Optional DNS server for host names (default: PS4 settings):\n"
-                  "# dns = 1.1.1.1\n", f);
+                  "# dns = 1.1.1.1\n"
+                  "# Optional WireGuard tunnel to the server (a wg-quick .conf\n"
+                  "# file with one [Peer], as exported by most WireGuard servers):\n"
+                  "# wireguard = " APP_DIR "/wg.conf\n", f);
             fclose(f);
         }
         return -1;
@@ -105,6 +112,8 @@ static int load_config(void)
             snprintf(cfg_ca, sizeof(cfg_ca), "%s", eq + 1);
         else if (strcasecmp(line, "dns") == 0)
             snprintf(cfg_dns, sizeof(cfg_dns), "%s", eq + 1);
+        else if (strcasecmp(line, "wireguard") == 0)
+            snprintf(cfg_wg, sizeof(cfg_wg), "%s", eq + 1);
     }
     fclose(f);
     {   /* No trailing slash on dest. */
@@ -218,6 +227,8 @@ static p2f_client *make_client(int timeout_ms)
         return NULL;
     if (cfg_ca[0])
         p2f_client_set_ca_file(c, cfg_ca);
+    if (wg_tunnel_net())
+        p2f_client_set_net(c, wg_tunnel_net());
     return c;
 }
 
@@ -406,6 +417,10 @@ static void draw(void)
     /* Header. */
     gfx_text(80, 50, 5, C_TEXT, "P2PS", 0);
     gfx_text(280, 66, 3, C_DIM, "Powered by P2F", 0);
+    if (cfg_wg[0]) {
+        int up = wg_tunnel_status(buf, sizeof(buf));
+        gfx_text(760, 70, 2, up == 1 ? C_OK : C_DIM, buf, 70);
+    }
     snprintf(buf, sizeof(buf), "%s -> %s", cfg_url, cfg_dest);
     gfx_text(80, 120, 2, C_DIM, buf, 110);
 
@@ -560,6 +575,16 @@ int main(void)
         for (;;)
             draw_message("The dns value in config.ini is not valid.",
                          "Use an IPv4 address, for example dns = 1.1.1.1", NULL);
+    }
+    if (cfg_wg[0]) {
+        static char why[512];
+        if (wg_tunnel_start(cfg_wg, why, sizeof(why)) != 0) {
+            log_line("wireguard: %s", why);
+            for (;;)
+                draw_message("WireGuard could not start.", why,
+                             "Fix the file or remove the wireguard line, then restart the app.");
+        }
+        log_line("wireguard: started (%s)", cfg_wg);
     }
     ui_client = make_client(10000);
     if (!ui_client) {

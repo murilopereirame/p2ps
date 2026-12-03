@@ -17,15 +17,21 @@ From p2f-lib:
   it, which takes minutes for a big file. The app shows "Server is preparing
   the file" and waits (Square stops it) instead of failing.
 
+From this app: an optional [WireGuard](#wireguard) tunnel to reach a server
+that is only on your VPN.
+
 ## Layout
 
 | Path | Contents |
 |---|---|
 | `ps4/` | The PS4 app: screen, controller, download queue, and `platform_ps4.c` (the p2f-lib platform hooks: random, DNS, sleep, clock). |
+| `wg/` | The WireGuard tunnel: the lwIP port, the WireGuard glue around wireguard-lwip, the `.conf` reader, and the p2f-lib network hooks. |
+| `tests/wg/` | Desktop tests of the tunnel against wireguard-go (`run.sh`). |
 | `p2f-lib/` | p2f-lib as a git submodule, pinned to one commit. `make` builds its PS4 library from source. |
-| `scripts/fetch_deps.sh` | Checks out the submodule, fetches p2f-lib's own sources (mbedTLS, cJSON) and the font. |
+| `scripts/fetch_deps.sh` | Checks out the submodule, fetches p2f-lib's own sources (mbedTLS, cJSON), the font, lwIP and wireguard-lwip. |
 | `Makefile` | PS4 build (`.pkg`). |
-| `.github/workflows/build-pkg.yml` | CI: builds the `.pkg` on merges to `main` and on demand. |
+| `.github/workflows/build-pkg.yml` | CI: builds the `.pkg` on merges to `main`, on releases and on demand. |
+| `.github/workflows/test.yml` | CI: the WireGuard tests on pull requests and merges to `main`. |
 
 ## Requirements
 
@@ -39,7 +45,7 @@ From p2f-lib:
 ```sh
 git clone --recurse-submodules https://github.com/murilopereirame/p2ps.git
 cd p2ps
-scripts/fetch_deps.sh                       # submodule + mbedTLS, cJSON, font8x8
+scripts/fetch_deps.sh                       # submodule + mbedTLS, cJSON, font8x8, lwIP, wireguard-lwip
 export OO_PS4_TOOLCHAIN=/path/to/PS4Toolchain
 make                                        # -> IV0000-PTOF00001_00-P2FDOWNLOADER000.pkg
 ```
@@ -50,7 +56,7 @@ edit or check out another commit inside `p2f-lib/` and run `make` again.
 ### CI
 
 `.github/workflows/build-pkg.yml` builds the `.pkg` on every merge to `main`,
-on every published GitHub release, and when started by hand (Actions ->
+on every pull request, on every published GitHub release, and when started by hand (Actions ->
 "Build PS4 pkg" -> Run workflow; you can name a p2f-lib branch to build
 against). The `.pkg` is always a workflow artifact. Builds from `main` also
 update the [`latest` pre-release](../../releases/tag/latest), and a release
@@ -75,6 +81,14 @@ The client tests (desktop build of the library against a mock server: resume,
 connection loss, checksum, HTTPS, DNS, large-file preparing) are in p2f-lib:
 `make test` there.
 
+The WireGuard tunnel is tested on the desktop: `tests/wg/run.sh` builds the
+same tunnel code for Linux and runs it against
+[wireguard-go](https://git.zx2c4.com/wireguard-go) (the reference WireGuard,
+in userspace, no root needed) with a mock server behind it. It checks a
+20 MB download through the tunnel, a DNS name served inside the tunnel,
+addresses outside `AllowedIPs`, a preshared key, a wrong key and a broken
+`.conf`. It needs Go, Node 20+ and `python3-cryptography`.
+
 ## Use on the PS4
 
 1. Install the `.pkg` and start the app once. The app writes `/data/p2f/config.ini`.
@@ -85,6 +99,7 @@ connection loss, checksum, HTTPS, DNS, large-file preparing) are in p2f-lib:
    dest  = /data/p2f/downloads
    # ca  = /data/p2f/ca.pem              # optional, see "HTTPS" below
    # dns = 1.1.1.1                       # optional, see "Host names" below
+   # wireguard = /data/p2f/wg.conf       # optional, see "WireGuard" below
    ```
    Make the token on the server with `node src/server/cli.ts add-token <user> <name>`.
 3. Start the app again.
@@ -128,6 +143,47 @@ The result is kept for 5 minutes. If no step works, the error shows the reason
 for each step (for example `NXDOMAIN` or `no answer`).
 If the name exists only in your LAN or VPN, set `dns` to the DNS server that knows it.
 
+### WireGuard
+
+The app can reach the server through a WireGuard tunnel, for example a
+server that is only on your home VPN. The PS4 cannot create a VPN
+interface, so the tunnel runs inside the app (WireGuard over a userspace
+TCP/IP stack) and only the app's own connections use it.
+
+1. Make a peer for the PS4 on your WireGuard server and export its
+   `wg-quick` config (the same file you would import on a phone).
+2. Copy it to the PS4, for example `/data/p2f/wg.conf`, and add
+   `wireguard = /data/p2f/wg.conf` to `config.ini`.
+3. Set `url` to the server's address inside the VPN, for example
+   `http://10.0.0.5:8000`.
+
+```ini
+[Interface]
+PrivateKey = ...
+Address    = 10.66.0.2/32
+DNS        = 10.66.0.1           # optional: names in url are looked up here
+MTU        = 1420                # optional
+
+[Peer]
+PublicKey           = ...
+PresharedKey        = ...         # optional
+Endpoint            = vpn.example.com:51820
+AllowedIPs          = 10.66.0.0/24, 10.0.0.0/24
+PersistentKeepalive = 25          # optional
+```
+
+- The screen header shows the tunnel: "WireGuard up: ... (last packet Ns
+  ago)" or "WireGuard: connecting to ...".
+- Only addresses in `AllowedIPs` go into the tunnel; others use the normal
+  network. `AllowedIPs = 0.0.0.0/0` sends everything through it.
+- With `DNS`, host names in `url` are looked up through the tunnel first,
+  then the normal way.
+- One `[Peer]`, IPv4 only (IPv6 entries are skipped). `ListenPort` is optional.
+- If the handshake does not finish within 15 s the download fails with
+  "no WireGuard handshake with ..." (wrong key, endpoint or port blocked).
+- An error in the file stops the app at start with the reason; fix the
+  file or remove the `wireguard` line.
+
 ### Notes
 
 - Keep the app in the foreground. The PS4 suspends apps in the background.
@@ -149,4 +205,7 @@ git add p2f-lib && git commit -m "Use p2f-lib 0.4.0"
 - This code: MIT (same as p2f-lib).
 - p2f-lib bundles mbedTLS (Apache-2.0), cJSON (MIT) and the Mozilla CA list
   (MPL-2.0); see its `THIRD_PARTY.md`. font8x8: public domain.
+- The WireGuard tunnel uses lwIP (BSD-3-Clause) and wireguard-lwip
+  (BSD-3-Clause); `wg/wireguardif.c` is a changed copy of the latter's
+  file, with its license header kept.
 - `libc.prx`, `libSceFios2.prx` and `right.sprx` come from the OpenOrbis toolchain at build time. They are not in this repository.

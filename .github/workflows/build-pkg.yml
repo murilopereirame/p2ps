@@ -1,5 +1,5 @@
-# Build the PS4 .pkg on every merge to main, on every published GitHub
-# release, or by hand (Actions tab -> "Build PS4 pkg" -> Run workflow).
+# Build the PS4 .pkg on every merge to main, on every pull request, on every
+# published GitHub release, or by hand (Actions tab -> "Build PS4 pkg" -> Run workflow).
 #
 # The pkg is kept as a workflow artifact.
 #   - A build from main also updates the "latest" pre-release, so the newest
@@ -10,6 +10,7 @@ name: Build PS4 pkg
 on:
   push:
     branches: [main]
+  pull_request:
   release:
     types: [published]
   workflow_dispatch:

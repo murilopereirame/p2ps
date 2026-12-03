@@ -1,0 +1,37 @@
+# WireGuard tunnel tests (tests/wg/run.sh): the app's tunnel code, built for
+# Linux, against wireguard-go with a mock peer-to-file server behind it.
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  wireguard:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache-dependency-path: tests/wg/peer/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-cryptography
+      - name: Fetch dependencies
+        run: scripts/fetch_deps.sh
+      - name: WireGuard tests
+        run: tests/wg/run.sh

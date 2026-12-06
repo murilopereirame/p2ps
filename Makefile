@@ -43,13 +43,16 @@ FONT        := third_party/font8x8
 LIBS        := -lc -lkernel -lSceVideoOut -lScePad -lSceUserService \
                -lSceSystemService -lSceNet -lSceNetCtl
 
+# The WireGuard tunnel (wg/): lwIP + wireguard-lwip, see wg/wg.mk.
+include wg/wg.mk
+
 CFLAGS      := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -O2 \
                -isysroot $(TOOLCHAIN) -isystem $(TOOLCHAIN)/include \
-               -Ips4 -I$(P2FLIB)/include -I$(FONT) -DP2F_PS4
+               -Ips4 -I$(P2FLIB)/include -I$(FONT) $(WG_INC) -DP2F_PS4
 LDFLAGS     := -m elf_x86_64 -pie --script $(TOOLCHAIN)/link.x --eh-frame-hdr \
                -L$(TOOLCHAIN)/lib $(LIBS) $(TOOLCHAIN)/lib/crt1.o
 
-SRC         := ps4/main.c ps4/gfx.c ps4/platform_ps4.c
+SRC         := ps4/main.c ps4/gfx.c ps4/platform_ps4.c $(WG_SRC)
 OBJS        := $(patsubst %.c,$(BUILD)/%.o,$(SRC))
 LIBP2F      := $(P2FLIB)/build/ps4/libp2f.a
 
@@ -102,6 +105,10 @@ $(PKGDIR)/sce_sys/about/right.sprx:
 $(PKGDIR)/sce_module/%.prx:
 	@mkdir -p $(dir $@)
 	cp $(TOOLCHAIN)/samples/hello_world/sce_module/$*.prx $@
+
+$(BUILD)/third_party/%.o: third_party/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -w -c -o $@ $<
 
 $(BUILD)/%.o: %.c
 	@mkdir -p $(dir $@)

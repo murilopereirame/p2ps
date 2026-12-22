@@ -12,10 +12,12 @@
  *                                        a WireGuard tunnel; a wg-quick
  *                                        style file with one [Peer])
  *
- * Controls:
- *   Up/Down  move     Left/Right  page     X  open folder / queue file
- *   Triangle queue this folder   O  parent folder
- *   Square   cancel the current download    Options  refresh
+ * Controls (L1 / R1 switch between the file list and the queue):
+ *   Files:  Up/Down move   Left/Right page   X open folder / queue file
+ *           Triangle queue this folder   O parent folder
+ *           Square pause the current download   Options refresh
+ *   Queue:  X pause / resume   Square cancel (remove)   Triangle download next
+ *           L2 / R2 move up / down   Options clear finished   O back to files
  */
 #include <errno.h>
 #include <pthread.h>
@@ -38,6 +40,7 @@
 #define APP_DIR     "/data/p2f"
 #define CONFIG_PATH APP_DIR "/config.ini"
 #define LOG_PATH    APP_DIR "/p2f.log"
+#define QUEUE_PATH  APP_DIR "/queue.txt"
 #define MAX_QUEUE   64
 #define MAX_TRIES   8
 #define ROWS        16
@@ -51,6 +54,7 @@
 #define C_OK     0x3ccf7a
 #define C_ERR    0xff5a5a
 #define C_SEL    0x2b3a5c
+#define C_WARN   0xffb84c
 
 /* ---- Config and log --------------------------------------------------- */
 
@@ -166,16 +170,35 @@ static void human(uint64_t b, char *out, size_t n)
     snprintf(out, n, i ? "%.1f %s" : "%.0f %s", v, u[i]);
 }
 
-/* ---- Download worker -------------------------------------------------- */
+/* ---- Download queue ---------------------------------------------------- */
+
+/*
+ * The queue is an ordered list of items. The worker always takes the first
+ * waiting item. Pause stops a download and keeps its bytes on disk (resume
+ * continues it); cancel takes the item out of the queue. Unfinished items
+ * are saved to QUEUE_PATH, so a paused item is still there after a restart.
+ */
+enum { Q_WAITING, Q_ACTIVE, Q_PAUSED, Q_DONE, Q_FAILED };
+
+typedef struct {
+    int id;
+    int state;
+    int64_t size;        /* from the listing; -1 for a folder or unknown */
+    uint64_t done;       /* bytes at the last pause / finish */
+    uint64_t total;
+    char remote[1024];
+    char note[160];      /* why it failed */
+} q_item;
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t wake = PTHREAD_COND_INITIALIZER;
 
-static char *queue[MAX_QUEUE];
-static int q_head, q_len;
+static q_item queue[MAX_QUEUE];
+static int q_count, q_next_id = 1;
 
 static struct {
     int active;
+    int id;              /* the queue item in progress */
     char name[512];
     p2f_progress prog;
     int attempt;
@@ -184,19 +207,225 @@ static struct {
     uint32_t status_color;
 } dl;
 
-static int queue_push(const char *remote)
+/* All q_* helpers below run with `lock` held. */
+
+static int q_find(int id)
 {
-    int ok = 0;
+    int i;
+    for (i = 0; i < q_count; i++)
+        if (queue[i].id == id)
+            return i;
+    return -1;
+}
+
+static int q_first_waiting(void)
+{
+    int i;
+    for (i = 0; i < q_count; i++)
+        if (queue[i].state == Q_WAITING)
+            return i;
+    return -1;
+}
+
+static void q_remove_at(int i)
+{
+    memmove(&queue[i], &queue[i + 1], (size_t)(q_count - i - 1) * sizeof(queue[0]));
+    q_count--;
+}
+
+/* Move item `from` to position `to`, shifting the items in between. */
+static void q_move(int from, int to)
+{
+    q_item t;
+    if (from == to || from < 0 || to < 0 || from >= q_count || to >= q_count)
+        return;
+    t = queue[from];
+    if (from < to)
+        memmove(&queue[from], &queue[from + 1], (size_t)(to - from) * sizeof(t));
+    else
+        memmove(&queue[to + 1], &queue[to], (size_t)(from - to) * sizeof(t));
+    queue[to] = t;
+}
+
+static void q_save(void)
+{
+    FILE *f = fopen(QUEUE_PATH ".tmp", "w");
+    int i;
+    if (!f)
+        return;
+    for (i = 0; i < q_count; i++) {
+        const q_item *q = &queue[i];
+        if (q->state == Q_DONE)
+            continue;
+        /* An interrupted download comes back as waiting. */
+        fprintf(f, "%c\t%lld\t%s\n", q->state == Q_PAUSED ? 'P' : 'W',
+                (long long)q->size, q->remote);
+    }
+    fclose(f);
+    rename(QUEUE_PATH ".tmp", QUEUE_PATH);
+}
+
+static int q_add(const char *remote, int64_t size, int state)
+{
+    q_item *q;
+    int i;
+    for (i = 0; i < q_count; i++) {
+        /* Already queued: queueing it again resumes it. */
+        if (strcmp(queue[i].remote, remote) == 0 && queue[i].state != Q_DONE) {
+            if (queue[i].state == Q_PAUSED || queue[i].state == Q_FAILED)
+                queue[i].state = Q_WAITING;
+            return 1;
+        }
+    }
+    if (q_count == MAX_QUEUE) {
+        /* Full: drop the oldest finished item, if there is one. */
+        for (i = 0; i < q_count && queue[i].state != Q_DONE; i++)
+            ;
+        if (i == q_count)
+            return 0;
+        q_remove_at(i);
+    }
+    q = &queue[q_count++];
+    memset(q, 0, sizeof(*q));
+    q->id = q_next_id++;
+    q->state = state;
+    q->size = size;
+    snprintf(q->remote, sizeof(q->remote), "%s", remote);
+    return 1;
+}
+
+static void q_load(void)
+{
+    char line[1200];
+    FILE *f = fopen(QUEUE_PATH, "r");
+    if (!f)
+        return;
+    while (fgets(line, sizeof(line), f)) {
+        char *t1, *t2;
+        trim(line);
+        t1 = strchr(line, '\t');
+        t2 = t1 ? strchr(t1 + 1, '\t') : NULL;
+        if (!t2 || !t2[1])
+            continue;
+        *t2 = '\0';
+        q_add(t2 + 1, strtoll(t1 + 1, NULL, 10), line[0] == 'P' ? Q_PAUSED : Q_WAITING);
+    }
+    fclose(f);
+}
+
+/* ---- Queue actions (UI thread) ---------------------------------------- */
+
+static int queue_push(const char *remote, int64_t size)
+{
+    int ok;
     pthread_mutex_lock(&lock);
-    if (q_len < MAX_QUEUE) {
-        queue[(q_head + q_len) % MAX_QUEUE] = strdup(remote);
-        q_len++;
-        ok = 1;
+    ok = q_add(remote, size, Q_WAITING);
+    if (ok) {
+        q_save();
         pthread_cond_signal(&wake);
     }
     pthread_mutex_unlock(&lock);
     return ok;
 }
+
+/* Pause a waiting or downloading item; resume a paused or failed one. */
+static void queue_toggle(int id)
+{
+    int i;
+    pthread_mutex_lock(&lock);
+    i = q_find(id);
+    if (i >= 0) {
+        q_item *q = &queue[i];
+        if (q->state == Q_ACTIVE || q->state == Q_WAITING) {
+            if (q->state == Q_ACTIVE && dl.active && dl.id == id) {
+                q->done = dl.prog.bytes_done;
+                q->total = dl.prog.bytes_total;
+                dl.cancel = 1;
+            }
+            q->state = Q_PAUSED;
+        } else if (q->state == Q_PAUSED || q->state == Q_FAILED) {
+            q->state = Q_WAITING;
+            q->note[0] = '\0';
+        }
+        q_save();
+        pthread_cond_signal(&wake);
+    }
+    pthread_mutex_unlock(&lock);
+}
+
+/* Take an item out of the queue (stops it first if it is downloading). */
+static void queue_cancel(int id)
+{
+    int i;
+    pthread_mutex_lock(&lock);
+    i = q_find(id);
+    if (i >= 0) {
+        if (dl.active && dl.id == id)
+            dl.cancel = 1;
+        q_remove_at(i);
+        q_save();
+    }
+    pthread_mutex_unlock(&lock);
+}
+
+/* Make this item the next one to download. */
+static void queue_make_next(int id)
+{
+    int i, w;
+    pthread_mutex_lock(&lock);
+    i = q_find(id);
+    if (i >= 0 && queue[i].state != Q_ACTIVE && queue[i].state != Q_DONE) {
+        queue[i].state = Q_WAITING;
+        queue[i].note[0] = '\0';
+        w = q_first_waiting();
+        if (w >= 0 && w < i)
+            q_move(i, w);
+        q_save();
+        pthread_cond_signal(&wake);
+    }
+    pthread_mutex_unlock(&lock);
+}
+
+/* Move an item one place up (-1) or down (+1). Returns its new index. */
+static int queue_shift(int id, int dir)
+{
+    int i, j = -1;
+    pthread_mutex_lock(&lock);
+    i = q_find(id);
+    if (i >= 0) {
+        j = i + dir;
+        if (j < 0 || j >= q_count)
+            j = i;
+        q_move(i, j);
+        q_save();
+    }
+    pthread_mutex_unlock(&lock);
+    return j;
+}
+
+/* Remove the finished items from the list. */
+static void queue_clear_done(void)
+{
+    int i;
+    pthread_mutex_lock(&lock);
+    for (i = q_count - 1; i >= 0; i--)
+        if (queue[i].state == Q_DONE)
+            q_remove_at(i);
+    pthread_mutex_unlock(&lock);
+}
+
+/* Pause the download in progress (Square in the file list). */
+static void queue_pause_active(void)
+{
+    int id;
+    pthread_mutex_lock(&lock);
+    id = dl.active ? dl.id : 0;
+    pthread_mutex_unlock(&lock);
+    if (id)
+        queue_toggle(id);
+}
+
+/* ---- Download worker -------------------------------------------------- */
 
 static void set_status(uint32_t color, const char *fmt, ...)
 {
@@ -244,19 +473,21 @@ static void *worker(void *arg)
     }
 
     for (;;) {
-        char *remote;
-        int rc = P2F_OK, attempt;
+        char remote[1024];
+        int rc = P2F_OK, attempt, id, i, state = -1;
         /* prepare_timeout_ms 0: wait for the server as long as it takes. */
         p2f_download_opts opts = { on_progress, NULL, 1, 30000, 0 };
 
         pthread_mutex_lock(&lock);
-        while (q_len == 0)
+        while ((i = q_first_waiting()) < 0)
             pthread_cond_wait(&wake, &lock);
-        remote = queue[q_head];
-        q_head = (q_head + 1) % MAX_QUEUE;
-        q_len--;
+        queue[i].state = Q_ACTIVE;
+        id = queue[i].id;
+        snprintf(remote, sizeof(remote), "%s", queue[i].remote);
         dl.active = 1;
+        dl.id = id;
         dl.cancel = 0;
+        dl.attempt = 1;
         memset(&dl.prog, 0, sizeof(dl.prog));
         snprintf(dl.name, sizeof(dl.name), "%s", remote);
         pthread_mutex_unlock(&lock);
@@ -271,11 +502,11 @@ static void *worker(void *arg)
                 break;
             log_line("retry %d for %s: %s", attempt, remote, p2f_last_error(c));
             set_status(C_DIM, "Retry %d/%d: %s", attempt, MAX_TRIES, p2f_last_error(c));
-            {   /* Back off 2, 4, 8 ... 30 s; a cancel stops the wait. */
-                int s = 2 << (attempt - 1), i;
+            {   /* Back off 2, 4, 8 ... 30 s; pause or cancel stops the wait. */
+                int s = 2 << (attempt - 1), k;
                 if (s > 30)
                     s = 30;
-                for (i = 0; i < s * 10 && !dl.cancel; i++)
+                for (k = 0; k < s * 10 && !dl.cancel; k++)
                     sceKernelUsleep(100000);
             }
             if (dl.cancel) {
@@ -284,27 +515,54 @@ static void *worker(void *arg)
             }
         }
 
+        /* Record the result on the item, if it is still in the queue. */
+        pthread_mutex_lock(&lock);
+        i = q_find(id);
+        if (i >= 0) {
+            q_item *q = &queue[i];
+            if (rc == P2F_OK) {
+                q->state = Q_DONE;
+                q->done = q->total = dl.prog.bytes_total;
+            } else if (rc == P2F_ERR_ABORT) {
+                /* Paused from the UI (or resumed again already). */
+                if (q->state == Q_ACTIVE)
+                    q->state = Q_PAUSED;
+                q->done = dl.prog.bytes_done;
+                q->total = dl.prog.bytes_total;
+            } else {
+                q->state = Q_FAILED;
+                q->done = dl.prog.bytes_done;
+                q->total = dl.prog.bytes_total;
+                snprintf(q->note, sizeof(q->note), "%s", p2f_last_error(c));
+            }
+            state = q->state;
+            q_save();
+        }
+        dl.active = 0;
+        dl.id = 0;
+        pthread_mutex_unlock(&lock);
+
         if (rc == P2F_OK) {
-            char msg[600];
+            char msg[1100];
             snprintf(msg, sizeof(msg), "Downloaded: %s", remote);
             set_status(C_OK, "%s", msg);
             notify(msg);
             log_line("done %s", remote);
         } else if (rc == P2F_ERR_ABORT) {
-            set_status(C_DIM, "Stopped: %s (resume: queue it again)", remote);
-            log_line("stopped %s", remote);
+            if (i < 0) {
+                set_status(C_DIM, "Cancelled: %s", remote);
+                log_line("cancelled %s", remote);
+            } else {
+                set_status(C_DIM, "%s: %s", state == Q_PAUSED ? "Paused" : "Resuming", remote);
+                log_line("paused %s", remote);
+            }
         } else {
-            char msg[800];
+            char msg[1300];
             snprintf(msg, sizeof(msg), "Failed: %s - %s", remote, p2f_last_error(c));
             set_status(C_ERR, "%s", msg);
             notify(msg);
             log_line("%s", msg);
         }
-
-        pthread_mutex_lock(&lock);
-        dl.active = 0;
-        pthread_mutex_unlock(&lock);
-        free(remote);
     }
     return NULL;
 }
@@ -391,45 +649,43 @@ static void go_parent(void)
 
 /* ---- Drawing ---------------------------------------------------------- */
 
+enum { VIEW_FILES, VIEW_QUEUE };
+static int view = VIEW_FILES;
+static int qsel, qtop;            /* cursor in the queue view */
+
 static uint64_t speed_bps;
+static q_item snap[MAX_QUEUE];    /* the queue as drawn this frame */
+static int snap_n;
 
-static void draw(void)
+static const char *state_name(int s)
 {
-    char buf[1024], a[32], b[32];
-    int i, y;
-    int active, attempt, qn;
-    p2f_progress prog;
-    char name[512], status[512];
-    uint32_t scol;
-
-    pthread_mutex_lock(&lock);
-    active = dl.active;
-    attempt = dl.attempt;
-    prog = dl.prog;
-    qn = q_len;
-    snprintf(name, sizeof(name), "%s", dl.name);
-    snprintf(status, sizeof(status), "%s", dl.status);
-    scol = dl.status_color ? dl.status_color : C_DIM;
-    pthread_mutex_unlock(&lock);
-
-    gfx_clear(C_BG);
-
-    /* Header. */
-    gfx_text(80, 50, 5, C_TEXT, "P2PS", 0);
-    gfx_text(280, 66, 3, C_DIM, "Powered by P2F", 0);
-    if (cfg_wg[0]) {
-        int up = wg_tunnel_status(buf, sizeof(buf));
-        gfx_text(760, 70, 2, up == 1 ? C_OK : C_DIM, buf, 70);
+    switch (s) {
+    case Q_ACTIVE: return "DOWNLOADING";
+    case Q_PAUSED: return "PAUSED";
+    case Q_DONE:   return "DONE";
+    case Q_FAILED: return "FAILED";
+    default:       return "WAITING";
     }
-    snprintf(buf, sizeof(buf), "%s -> %s", cfg_url, cfg_dest);
-    gfx_text(80, 120, 2, C_DIM, buf, 110);
+}
 
-    /* Path. */
+static uint32_t state_color(int s)
+{
+    switch (s) {
+    case Q_ACTIVE: return C_ACCENT;
+    case Q_DONE:   return C_OK;
+    case Q_FAILED: return C_ERR;
+    case Q_PAUSED: return C_WARN;
+    default:       return C_DIM;
+    }
+}
+
+static void draw_files(void)
+{
+    char buf[1100], a[32];
+    int i, y = 220;
+
     snprintf(buf, sizeof(buf), "/%s", cwd);
-    gfx_text(80, 170, 3, C_ACCENT, buf, 72);
-
-    /* List. */
-    y = 220;
+    gfx_text(80, 170, 3, C_ACCENT, buf, 60);
     if (browse_err[0]) {
         gfx_text(100, y, 3, strcmp(browse_err, "Loading...") ? C_ERR : C_DIM, browse_err, 70);
     } else if (n_entries == 0) {
@@ -451,12 +707,126 @@ static void draw(void)
         snprintf(buf, sizeof(buf), "%d / %d", sel + 1, (int)n_entries);
         gfx_text(1600, 170, 3, C_DIM, buf, 0);
     }
+}
+
+static void draw_queue(const p2f_progress *prog, int active_id)
+{
+    char buf[1100], a[32], b[32];
+    int i, y = 220, waiting = 0;
+
+    for (i = 0; i < snap_n; i++)
+        waiting += snap[i].state == Q_WAITING;
+    if (snap_n == 0) {
+        gfx_text(80, 170, 3, C_ACCENT, "Queue", 0);
+        gfx_text(100, y, 3, C_DIM, "The queue is empty. Add files with X in the file list.", 0);
+        return;
+    }
+    if (qsel < snap_n && snap[qsel].state == Q_FAILED && snap[qsel].note[0]) {
+        snprintf(buf, sizeof(buf), "Failed: %s", snap[qsel].note);
+        gfx_text(80, 170, 3, C_ERR, buf, 60);
+    } else {
+        snprintf(buf, sizeof(buf), "Queue: %d item%s, %d waiting", snap_n,
+                 snap_n == 1 ? "" : "s", waiting);
+        gfx_text(80, 170, 3, C_ACCENT, buf, 60);
+    }
+    if (snap_n > ROWS) {
+        snprintf(buf, sizeof(buf), "%d / %d", qsel + 1, snap_n);
+        gfx_text(1600, 170, 3, C_DIM, buf, 0);
+    }
+
+    for (i = 0; i < ROWS && qtop + i < snap_n; i++) {
+        const q_item *q = &snap[qtop + i];
+        int row_y = y + i * 34;
+        uint64_t done = q->done, total = q->total;
+        if (qtop + i == qsel)
+            gfx_rect(70, row_y - 6, 1780, 34, C_SEL);
+        gfx_text(90, row_y, 3, state_color(q->state), state_name(q->state), 0);
+        snprintf(buf, sizeof(buf), "%s%s", q->remote, q->size < 0 ? "/" : "");
+        gfx_text(400, row_y, 3, q->state == Q_DONE ? C_DIM : C_TEXT, buf, 44);
+
+        if (q->id == active_id && q->state == Q_ACTIVE) {
+            done = prog->bytes_done;
+            total = prog->bytes_total;
+        }
+        buf[0] = '\0';
+        if (total > 0 && q->state != Q_DONE) {
+            snprintf(buf, sizeof(buf), "%5.1f%%", (double)done * 100.0 / (double)total);
+            human(total, b, sizeof(b));
+            snprintf(buf + strlen(buf), sizeof(buf) - strlen(buf), " of %s", b);
+        } else if (total > 0 || q->size >= 0) {
+            human(total > 0 ? total : (uint64_t)q->size, a, sizeof(a));
+            snprintf(buf, sizeof(buf), "%s", a);
+        } else {
+            snprintf(buf, sizeof(buf), "folder");
+        }
+        gfx_text(1490, row_y, 3, C_DIM, buf, 15);
+    }
+}
+
+static void draw(void)
+{
+    char buf[1100], a[32], b[32];
+    int i, active, attempt, active_id, pending = 0, next = -1;
+    p2f_progress prog;
+    char name[512], status[512];
+    uint32_t scol;
+
+    pthread_mutex_lock(&lock);
+    active = dl.active;
+    active_id = dl.id;
+    attempt = dl.attempt;
+    prog = dl.prog;
+    snap_n = q_count;
+    memcpy(snap, queue, (size_t)q_count * sizeof(queue[0]));
+    snprintf(name, sizeof(name), "%s", dl.name);
+    snprintf(status, sizeof(status), "%s", dl.status);
+    scol = dl.status_color ? dl.status_color : C_DIM;
+    pthread_mutex_unlock(&lock);
+
+    for (i = 0; i < snap_n; i++) {
+        if (snap[i].state == Q_WAITING) {
+            if (next < 0)
+                next = i;
+            pending++;
+        }
+    }
+    if (qsel >= snap_n)
+        qsel = snap_n ? snap_n - 1 : 0;
+    if (qsel < qtop)
+        qtop = qsel;
+    if (qsel >= qtop + ROWS)
+        qtop = qsel - ROWS + 1;
+
+    gfx_clear(C_BG);
+
+    /* Header. */
+    gfx_text(80, 50, 5, C_TEXT, "P2PS", 0);
+    gfx_text(280, 66, 3, C_DIM, "Powered by P2F", 0);
+    if (cfg_wg[0]) {
+        int up = wg_tunnel_status(buf, sizeof(buf));
+        gfx_text(760, 70, 2, up == 1 ? C_OK : C_DIM, buf, 45);
+    }
+    snprintf(buf, sizeof(buf), "%s -> %s", cfg_url, cfg_dest);
+    gfx_text(80, 120, 2, C_DIM, buf, 70);
+
+    /* Tabs (L1 / R1). */
+    gfx_rect(view == VIEW_FILES ? 1490 : 1660, 52, view == VIEW_FILES ? 150 : 200, 44, C_SEL);
+    gfx_text(1505, 62, 3, view == VIEW_FILES ? C_TEXT : C_DIM, "Files", 0);
+    snprintf(buf, sizeof(buf), "Queue %d", snap_n);
+    gfx_text(1675, 62, 3, view == VIEW_QUEUE ? C_TEXT : C_DIM, buf, 0);
+    gfx_text(1430, 66, 2, C_DIM, "L1", 0);
+    gfx_text(1870, 66, 2, C_DIM, "R1", 0);
+
+    if (view == VIEW_FILES)
+        draw_files();
+    else
+        draw_queue(&prog, active_id);
 
     /* Download panel. */
     gfx_rect(60, 790, 1800, 200, C_PANEL);
     if (active && prog.preparing) {
         /* The server reads and hashes a big file once before it can send
-         * it. That can take minutes; the library waits (Square stops). */
+         * it. That can take minutes; the library waits (Square pauses). */
         double frac = prog.prepare_total ? (double)prog.prepare_done / (double)prog.prepare_total : 0.0;
         gfx_text(90, 810, 3, C_TEXT, name, 62);
         gfx_rect(90, 855, 1740, 30, 0x2c3240);
@@ -471,8 +841,7 @@ static void draw(void)
         gfx_text(90, 900, 3, C_DIM, buf, 0);
     } else if (active) {
         double frac = prog.bytes_total ? (double)prog.bytes_done / (double)prog.bytes_total : 0.0;
-        snprintf(buf, sizeof(buf), "%s", name);
-        gfx_text(90, 810, 3, C_TEXT, buf, 62);
+        gfx_text(90, 810, 3, C_TEXT, name, 62);
         gfx_rect(90, 855, 1740, 30, 0x2c3240);
         gfx_rect(90, 855, (int)(1740 * frac), 30, C_ACCENT);
         human(prog.bytes_done, a, sizeof(a));
@@ -496,17 +865,26 @@ static void draw(void)
     } else {
         gfx_text(90, 830, 3, C_DIM, "No active download.", 0);
     }
-    if (qn > 0) {
-        snprintf(buf, sizeof(buf), "Queued: %d", qn);
-        gfx_text(90, 950, 2, C_DIM, buf, 0);
+    /* What comes next. */
+    if (next >= 0) {
+        if (pending > 1)
+            snprintf(buf, sizeof(buf), "Next: %s  (+%d)", snap[next].remote, pending - 1);
+        else
+            snprintf(buf, sizeof(buf), "Next: %s", snap[next].remote);
+        gfx_text(90, 950, 2, C_DIM, buf, 50);
     }
     if (status[0])
-        gfx_text(300, 950, 2, scol, status, 100);
+        gfx_text(940, 950, 2, scol, status, 56);
 
     /* Footer. */
-    gfx_text(80, 1020, 2, C_DIM,
-             "X open/queue   TRIANGLE queue folder   O back   SQUARE cancel   OPTIONS refresh",
-             0);
+    if (view == VIEW_FILES)
+        gfx_text(80, 1020, 2, C_DIM,
+                 "X open/queue   TRIANGLE queue folder   O back   SQUARE pause current   "
+                 "OPTIONS refresh   R1 queue", 0);
+    else
+        gfx_text(80, 1020, 2, C_DIM,
+                 "X pause/resume   SQUARE cancel   TRIANGLE download next   "
+                 "L2/R2 move up/down   OPTIONS clear done   L1/O files", 0);
     gfx_present();
 }
 
@@ -592,6 +970,7 @@ int main(void)
             draw_message("The url in config.ini is not valid.",
                          "Use https://files.example.com or http://10.0.0.1:8000", NULL);
     }
+    q_load();
     pthread_create(&th, NULL, worker, NULL);
     log_line("app start, server %s", cfg_url);
     load_dir("");
@@ -610,39 +989,77 @@ int main(void)
         }
         prev = b;
 
-        if (n_entries > 0) {
-            if (pressed & ORBIS_PAD_BUTTON_UP)
-                sel = sel > 0 ? sel - 1 : (int)n_entries - 1;
-            if (pressed & ORBIS_PAD_BUTTON_DOWN)
-                sel = sel < (int)n_entries - 1 ? sel + 1 : 0;
-            if (pressed & ORBIS_PAD_BUTTON_LEFT)
-                sel = sel - ROWS < 0 ? 0 : sel - ROWS;
-            if (pressed & ORBIS_PAD_BUTTON_RIGHT)
-                sel = sel + ROWS >= (int)n_entries ? (int)n_entries - 1 : sel + ROWS;
-            if (sel < top)
-                top = sel;
-            if (sel >= top + ROWS)
-                top = sel - ROWS + 1;
-        }
-        if ((pressed & ORBIS_PAD_BUTTON_CROSS) && n_entries > 0) {
-            char p[1024];
-            child_path(entries[sel].name, p, sizeof(p));
-            if (entries[sel].is_dir) {
-                load_dir(p);
-            } else if (queue_push(p)) {
-                set_status(C_DIM, "Queued: %s", p);
+        if (pressed & ORBIS_PAD_BUTTON_R1)
+            view = VIEW_QUEUE;
+        if (pressed & ORBIS_PAD_BUTTON_L1)
+            view = VIEW_FILES;
+
+        if (view == VIEW_QUEUE) {
+            /* snap is the queue as drawn on the last frame. */
+            int id = qsel < snap_n ? snap[qsel].id : 0;
+            if (snap_n > 0) {
+                if (pressed & ORBIS_PAD_BUTTON_UP)
+                    qsel = qsel > 0 ? qsel - 1 : snap_n - 1;
+                if (pressed & ORBIS_PAD_BUTTON_DOWN)
+                    qsel = qsel < snap_n - 1 ? qsel + 1 : 0;
+                if (pressed & ORBIS_PAD_BUTTON_LEFT)
+                    qsel = qsel - ROWS < 0 ? 0 : qsel - ROWS;
+                if (pressed & ORBIS_PAD_BUTTON_RIGHT)
+                    qsel = qsel + ROWS >= snap_n ? snap_n - 1 : qsel + ROWS;
             }
+            if (id && (pressed & ORBIS_PAD_BUTTON_CROSS))
+                queue_toggle(id);
+            if (id && (pressed & ORBIS_PAD_BUTTON_SQUARE))
+                queue_cancel(id);
+            if (id && (pressed & ORBIS_PAD_BUTTON_TRIANGLE))
+                queue_make_next(id);
+            if (id && (pressed & (ORBIS_PAD_BUTTON_L2 | ORBIS_PAD_BUTTON_R2))) {
+                int j = queue_shift(id, (pressed & ORBIS_PAD_BUTTON_L2) ? -1 : 1);
+                if (j >= 0)
+                    qsel = j;   /* the cursor follows the item */
+            }
+            if (pressed & ORBIS_PAD_BUTTON_OPTIONS)
+                queue_clear_done();
+            if (pressed & ORBIS_PAD_BUTTON_CIRCLE)
+                view = VIEW_FILES;
+        } else {
+            if (n_entries > 0) {
+                if (pressed & ORBIS_PAD_BUTTON_UP)
+                    sel = sel > 0 ? sel - 1 : (int)n_entries - 1;
+                if (pressed & ORBIS_PAD_BUTTON_DOWN)
+                    sel = sel < (int)n_entries - 1 ? sel + 1 : 0;
+                if (pressed & ORBIS_PAD_BUTTON_LEFT)
+                    sel = sel - ROWS < 0 ? 0 : sel - ROWS;
+                if (pressed & ORBIS_PAD_BUTTON_RIGHT)
+                    sel = sel + ROWS >= (int)n_entries ? (int)n_entries - 1 : sel + ROWS;
+                if (sel < top)
+                    top = sel;
+                if (sel >= top + ROWS)
+                    top = sel - ROWS + 1;
+            }
+            if ((pressed & ORBIS_PAD_BUTTON_CROSS) && n_entries > 0) {
+                char p[1024];
+                child_path(entries[sel].name, p, sizeof(p));
+                if (entries[sel].is_dir)
+                    load_dir(p);
+                else if (queue_push(p, entries[sel].size))
+                    set_status(C_DIM, "Queued: %s", p);
+                else
+                    set_status(C_ERR, "The queue is full (%d items)", MAX_QUEUE);
+            }
+            if ((pressed & ORBIS_PAD_BUTTON_TRIANGLE) && cwd[0]) {
+                if (queue_push(cwd, -1))
+                    set_status(C_DIM, "Queued folder: %s", cwd);
+                else
+                    set_status(C_ERR, "The queue is full (%d items)", MAX_QUEUE);
+            }
+            if (pressed & ORBIS_PAD_BUTTON_CIRCLE)
+                go_parent();
+            if (pressed & ORBIS_PAD_BUTTON_SQUARE)
+                queue_pause_active();
+            if (pressed & ORBIS_PAD_BUTTON_OPTIONS)
+                load_dir(cwd);
         }
-        if ((pressed & ORBIS_PAD_BUTTON_TRIANGLE) && cwd[0]) {
-            if (queue_push(cwd))
-                set_status(C_DIM, "Queued folder: %s", cwd);
-        }
-        if (pressed & ORBIS_PAD_BUTTON_CIRCLE)
-            go_parent();
-        if (pressed & ORBIS_PAD_BUTTON_SQUARE)
-            dl.cancel = 1;
-        if (pressed & ORBIS_PAD_BUTTON_OPTIONS)
-            load_dir(cwd);
 
         /* Speed, sampled every second; keep the console awake. */
         if (now - last_us >= 1000000) {

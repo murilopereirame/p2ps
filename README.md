@@ -104,6 +104,11 @@ addresses outside `AllowedIPs`, a preshared key, a wrong key and a broken
    Make the token on the server with `node src/server/cli.ts add-token <user> <name>`.
 3. Start the app again.
 
+L1 and R1 switch between the file list and the queue. The bottom panel always
+shows the download in progress and the next item in the queue.
+
+File list:
+
 | Button | Action |
 |---|---|
 | Up / Down | Move the cursor (hold to repeat). |
@@ -111,11 +116,26 @@ addresses outside `AllowedIPs`, a preshared key, a wrong key and a broken
 | X | Open a folder, or add a file to the queue. |
 | Triangle | Add the current folder to the queue. |
 | O | Go to the parent folder. |
-| Square | Stop the current download (the bytes stay on disk). |
+| Square | Pause the current download (the bytes stay on disk). |
 | Options | Refresh the list. |
+| R1 | Show the queue. |
+
+Queue (every item, in order, with its state: waiting, downloading, paused,
+failed or done):
+
+| Button | Action |
+|---|---|
+| Up / Down, Left / Right | Move the cursor / one page. |
+| X | Pause the item, or resume a paused or failed one (it continues where it stopped). |
+| Square | Cancel: take the item out of the queue (stops it if it is downloading; the bytes already on disk stay). |
+| Triangle | Download this item next. |
+| L2 / R2 | Move the item up / down. |
+| Options | Clear the finished items. |
+| O or L1 | Back to the file list. |
 
 The app retries a failed download up to 8 times and resumes each time.
-To resume a stopped download, add it to the queue again.
+The unfinished queue is kept in `/data/p2f/queue.txt`, so paused and waiting
+items are still there when you start the app again.
 The log is in `/data/p2f/p2f.log`.
 
 ### HTTPS

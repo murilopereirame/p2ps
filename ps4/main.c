@@ -35,6 +35,7 @@
 
 #include "gfx.h"
 #include "p2f.h"
+#include "retry.h"
 #include "wg_tunnel.h"
 
 #define APP_DIR     "/data/p2f"
@@ -42,7 +43,8 @@
 #define LOG_PATH    APP_DIR "/p2f.log"
 #define QUEUE_PATH  APP_DIR "/queue.txt"
 #define MAX_QUEUE   64
-#define MAX_TRIES   8
+#define MAX_TRIES   8      /* failures counted at once before giving up */
+#define RETRY_EXPIRE_DEFAULT 600 /* seconds a failure keeps counting */
 #define ROWS        16
 
 /* Colors. */
@@ -60,6 +62,7 @@
 
 static char cfg_url[512], cfg_token[256], cfg_dest[512] = APP_DIR "/downloads";
 static char cfg_ca[512], cfg_dns[64], cfg_wg[512];
+static uint64_t cfg_retry_expire = RETRY_EXPIRE_DEFAULT;
 
 static void trim(char *s)
 {
@@ -93,7 +96,10 @@ static int load_config(void)
                   "# dns = 1.1.1.1\n"
                   "# Optional WireGuard tunnel to the server (a wg-quick .conf\n"
                   "# file with one [Peer], as exported by most WireGuard servers):\n"
-                  "# wireguard = " APP_DIR "/wg.conf\n", f);
+                  "# wireguard = " APP_DIR "/wg.conf\n"
+                  "# Seconds a failed try counts toward the 8-try limit before\n"
+                  "# it expires (0 = never expire):\n"
+                  "# retry_expire = 600\n", f);
             fclose(f);
         }
         return -1;
@@ -118,6 +124,12 @@ static int load_config(void)
             snprintf(cfg_dns, sizeof(cfg_dns), "%s", eq + 1);
         else if (strcasecmp(line, "wireguard") == 0)
             snprintf(cfg_wg, sizeof(cfg_wg), "%s", eq + 1);
+        else if (strcasecmp(line, "retry_expire") == 0 && eq[1]) {
+            char *end;
+            long v = strtol(eq + 1, &end, 10);
+            if (end != eq + 1 && v >= 0)
+                cfg_retry_expire = (uint64_t)v;
+        }
     }
     fclose(f);
     {   /* No trailing slash on dest. */
@@ -129,6 +141,12 @@ static int load_config(void)
 }
 
 static pthread_mutex_t log_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Seconds since the app started (for retry expiry). */
+static uint64_t now_s(void)
+{
+    return sceKernelGetProcessTime() / 1000000;
+}
 
 static void log_line(const char *fmt, ...)
 {
@@ -201,7 +219,7 @@ static struct {
     int id;              /* the queue item in progress */
     char name[512];
     p2f_progress prog;
-    int attempt;
+    retry_log fails;     /* recent failed tries; they expire over time */
     volatile int cancel;
     char status[512];
     uint32_t status_color;
@@ -474,7 +492,7 @@ static void *worker(void *arg)
 
     for (;;) {
         char remote[1024];
-        int rc = P2F_OK, attempt, id, i, state = -1;
+        int rc = P2F_OK, id, i, state = -1;
         /* prepare_timeout_ms 0: wait for the server as long as it takes. */
         p2f_download_opts opts = { on_progress, NULL, 1, 30000, 0 };
 
@@ -487,23 +505,29 @@ static void *worker(void *arg)
         dl.active = 1;
         dl.id = id;
         dl.cancel = 0;
-        dl.attempt = 1;
+        retry_reset(&dl.fails);
         memset(&dl.prog, 0, sizeof(dl.prog));
         snprintf(dl.name, sizeof(dl.name), "%s", remote);
         pthread_mutex_unlock(&lock);
 
         log_line("start %s", remote);
-        for (attempt = 1; attempt <= MAX_TRIES; attempt++) {
-            pthread_mutex_lock(&lock);
-            dl.attempt = attempt;
-            pthread_mutex_unlock(&lock);
+        /* Each failed try counts for cfg_retry_expire seconds and then
+         * expires, so a long download that fails now and then keeps going,
+         * while one that fails MAX_TRIES times within that time gives up. */
+        for (;;) {
+            int n;
             rc = p2f_download_path(c, remote, cfg_dest, &opts, NULL, 0);
             if (rc == P2F_OK || rc == P2F_ERR_ABORT || !p2f_is_retryable(rc))
                 break;
-            log_line("retry %d for %s: %s", attempt, remote, p2f_last_error(c));
-            set_status(C_DIM, "Retry %d/%d: %s", attempt, MAX_TRIES, p2f_last_error(c));
+            pthread_mutex_lock(&lock);
+            n = retry_fail(&dl.fails, now_s(), cfg_retry_expire);
+            pthread_mutex_unlock(&lock);
+            log_line("retry %d/%d for %s: %s", n, MAX_TRIES, remote, p2f_last_error(c));
+            if (n >= MAX_TRIES)
+                break;
+            set_status(C_DIM, "Retry %d/%d: %s", n, MAX_TRIES, p2f_last_error(c));
             {   /* Back off 2, 4, 8 ... 30 s; pause or cancel stops the wait. */
-                int s = 2 << (attempt - 1), k;
+                int s = 2 << (n - 1), k;
                 if (s > 30)
                     s = 30;
                 for (k = 0; k < s * 10 && !dl.cancel; k++)
@@ -766,7 +790,8 @@ static void draw_queue(const p2f_progress *prog, int active_id)
 static void draw(void)
 {
     char buf[1100], a[32], b[32];
-    int i, active, attempt, active_id, pending = 0, next = -1;
+    int i, active, retries, active_id, pending = 0, next = -1;
+    uint64_t expires_in;
     p2f_progress prog;
     char name[512], status[512];
     uint32_t scol;
@@ -774,7 +799,8 @@ static void draw(void)
     pthread_mutex_lock(&lock);
     active = dl.active;
     active_id = dl.id;
-    attempt = dl.attempt;
+    retries = retry_count(&dl.fails, now_s(), cfg_retry_expire);
+    expires_in = retry_next_expiry(&dl.fails, now_s(), cfg_retry_expire);
     prog = dl.prog;
     snap_n = q_count;
     memcpy(snap, queue, (size_t)q_count * sizeof(queue[0]));
@@ -858,12 +884,17 @@ static void draw(void)
             snprintf(buf, sizeof(buf), "%s/s", a);
         }
         gfx_text(1300, 900, 3, C_DIM, buf, 0);
-        if (attempt > 1) {
-            snprintf(buf, sizeof(buf), "try %d", attempt);
-            gfx_text(1700, 810, 3, C_DIM, buf, 0);
-        }
     } else {
         gfx_text(90, 830, 3, C_DIM, "No active download.", 0);
+    }
+    if (active && retries > 0) {
+        /* The count goes down as old failures expire. */
+        if (expires_in > 0)
+            snprintf(buf, sizeof(buf), "Retries %d/%d (one expires in %d:%02d)", retries,
+                     MAX_TRIES, (int)(expires_in / 60), (int)(expires_in % 60));
+        else
+            snprintf(buf, sizeof(buf), "Retries %d/%d", retries, MAX_TRIES);
+        gfx_text(90, 945, 3, C_DIM, buf, 0);
     }
     /* What comes next. */
     if (next >= 0) {

@@ -35,3 +35,11 @@ jobs:
         run: scripts/fetch_deps.sh
       - name: WireGuard tests
         run: tests/wg/run.sh
+
+  retry:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Retry expiry tests
+        run: make -C tests/retry

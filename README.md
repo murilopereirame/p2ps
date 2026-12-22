@@ -100,6 +100,7 @@ addresses outside `AllowedIPs`, a preshared key, a wrong key and a broken
    # ca  = /data/p2f/ca.pem              # optional, see "HTTPS" below
    # dns = 1.1.1.1                       # optional, see "Host names" below
    # wireguard = /data/p2f/wg.conf       # optional, see "WireGuard" below
+   # retry_expire = 600                  # optional, see "Retries" below
    ```
    Make the token on the server with `node src/server/cli.ts add-token <user> <name>`.
 3. Start the app again.
@@ -133,7 +134,7 @@ failed or done):
 | Options | Clear the finished items. |
 | O or L1 | Back to the file list. |
 
-The app retries a failed download up to 8 times and resumes each time.
+The app retries a failed download and resumes each time (see "Retries" below).
 The unfinished queue is kept in `/data/p2f/queue.txt`, so paused and waiting
 items are still there when you start the app again.
 The log is in `/data/p2f/p2f.log`.
@@ -210,6 +211,18 @@ PersistentKeepalive = 25          # optional
 - A USB drive is at `/mnt/usb0`. FAT32 cannot keep files larger than 4 GB. Use exFAT.
 - Text on screen uses an 8x8 font with Latin-1 characters. Other characters show as `?`.
 
+## Retries
+
+When a download fails with an error that can be retried (network drop,
+timeout, server busy), the app waits 2, 4, 8 ... up to 30 seconds and resumes
+where it stopped. Each failed try counts for `retry_expire` seconds (default
+600, 10 minutes) and then expires, so the retry count goes back down over
+time. The item is marked failed only when 8 tries fail within that time. A
+long download with a failure now and then keeps going; a server that is down
+gives up after a few minutes. The download panel shows `Retries N/8` and when
+the next one expires. Set `retry_expire = 0` to never expire tries (the old
+behaviour: 8 tries in total).
+
 ## Library
 
 See [p2f-lib](https://github.com/murilopereirame/p2f-lib) (`include/p2f.h`).
@@ -229,3 +242,4 @@ git add p2f-lib && git commit -m "Use p2f-lib 0.4.0"
   (BSD-3-Clause); `wg/wireguardif.c` is a changed copy of the latter's
   file, with its license header kept.
 - `libc.prx`, `libSceFios2.prx` and `right.sprx` come from the OpenOrbis toolchain at build time. They are not in this repository.
+

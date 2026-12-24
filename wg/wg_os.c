@@ -84,15 +84,23 @@ int wg_os_parse_ipv4(const char *s, uint32_t *ip_be)
 
 int wg_os_resolve(const char *host, uint32_t *ip_be, char *err, size_t errlen)
 {
-    struct in_addr a;
+    p2f_addr a[16];
+    int i, n;
     if (wg_os_parse_ipv4(host, ip_be) == 0)
         return 0;
     if (errlen)
         err[0] = '\0';
-    if (p2f_platform_resolve(host, &a, err, errlen) != 0)
+    n = p2f_platform_resolve(host, a, 16, err, errlen);
+    if (n <= 0)
         return -1;
-    *ip_be = a.s_addr;
-    return 0;
+    for (i = 0; i < n; i++) {
+        if (a[i].family == 4) {
+            memcpy(ip_be, a[i].ip, 4);
+            return 0;
+        }
+    }
+    snprintf(err, errlen, "no IPv4 address");
+    return -1;
 }
 
 void wg_os_format_ipv4(uint32_t ip_be, char *out, size_t n)

@@ -60,7 +60,7 @@ int p2f_platform_random(void *buf, size_t len)
     return 0;
 }
 
-/* The system resolver. Return 0 or a negative SCE error code. */
+/* The system resolver (IPv4 only). Return 0 or a negative SCE error code. */
 static int sce_resolve(const char *host, struct in_addr *out)
 {
     static int net_ready;
@@ -111,24 +111,32 @@ static void netctl_dns(int code, char *out, size_t max)
         snprintf(out, max, "%s", info.primary_dns);
 }
 
-int p2f_platform_resolve(const char *host, struct in_addr *out,
+/* One address: IPv4, or IPv6 if the host has no IPv4 address. IPv6 depends
+ * on the console's network, so it is used only where IPv4 cannot work. */
+int p2f_platform_resolve(const char *host, p2f_addr *out, int max,
                          char *err, size_t errlen)
 {
+    struct in_addr v4;
     char dns1[16], dns2[16], e1[160] = "", e2[160] = "";
     int rc;
 
-    rc = sce_resolve(host, out);
-    if (rc == 0)
-        return 0;
+    (void)max;  /* at least 1 */
+    rc = sce_resolve(host, &v4);
+    if (rc == 0) {
+        memset(out, 0, sizeof(*out));
+        out->family = 4;
+        memcpy(out->ip, &v4, 4);
+        return 1;
+    }
 
     /* Fallback: ask the PS4's DNS servers directly. */
     netctl_dns(NETCTL_INFO_PRIMARY_DNS, dns1, sizeof(dns1));
     netctl_dns(NETCTL_INFO_SECONDARY_DNS, dns2, sizeof(dns2));
-    if (dns1[0] && p2f_dns_query_a(dns1, 53, host, 3000, out, e1, sizeof(e1)) == 0)
-        return 0;
+    if (dns1[0] && p2f_dns_query(dns1, 53, host, 3000, out, 1, e1, sizeof(e1)) == 1)
+        return 1;
     if (dns2[0] && strcmp(dns1, dns2) != 0 &&
-        p2f_dns_query_a(dns2, 53, host, 3000, out, e2, sizeof(e2)) == 0)
-        return 0;
+        p2f_dns_query(dns2, 53, host, 3000, out, 1, e2, sizeof(e2)) == 1)
+        return 1;
 
     snprintf(err, errlen, "system resolver 0x%08x; %s%s%s",
              (unsigned)rc,

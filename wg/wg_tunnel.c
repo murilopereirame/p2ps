@@ -59,12 +59,13 @@ static void rx_thread(void *arg)
 
 /* ---- p2f_net hooks ------------------------------------------------------ */
 
-static int net_resolve(void *ctx, const char *host, uint8_t ip[4], char *err,
-                       size_t errlen)
+static int net_resolve(void *ctx, const char *host, p2f_addr *out, int max,
+                       char *err, size_t errlen)
 {
     ip_addr_t a;
     uint32_t lit;
     (void)ctx;
+    (void)max;
     (void)err;
     (void)errlen;
     if (wg_os_parse_ipv4(host, &lit) == 0 || !conf.dns)
@@ -72,18 +73,22 @@ static int net_resolve(void *ctx, const char *host, uint8_t ip[4], char *err,
     if (netconn_gethostbyname(host, &a) != ERR_OK)
         return P2F_NET_PASS;        /* not known inside: try the normal DNS */
     lit = ip4_addr_get_u32(&a);
-    memcpy(ip, &lit, 4);
-    return 0;
+    memset(out, 0, sizeof(*out));
+    out->family = 4;
+    memcpy(out->ip, &lit, 4);
+    return 1;
 }
 
-static int net_connect(void *ctx, const uint8_t ip[4], uint16_t port,
+static int net_connect(void *ctx, const p2f_addr *addr, uint16_t port,
                        int timeout_ms, char *err, size_t errlen)
 {
     struct sockaddr_in a;
     uint32_t dst;
     int fd, one = 1;
     (void)ctx;
-    memcpy(&dst, ip, 4);
+    if (addr->family != 4)
+        return P2F_NET_PASS;        /* the tunnel is IPv4 only */
+    memcpy(&dst, addr->ip, 4);
     if (!wg_conf_allows(&conf, dst))
         return P2F_NET_PASS;        /* not routed into the tunnel */
 

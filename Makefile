@@ -8,7 +8,7 @@
 # and cJSON) from source. Its desktop build and tests live in that repo.
 
 TITLE       := P2PS
-VERSION     := 1.05
+VERSION     := 1.06
 TITLE_ID    := PTOF00001
 CONTENT_ID  := IV0000-PTOF00001_00-P2FDOWNLOADER000
 

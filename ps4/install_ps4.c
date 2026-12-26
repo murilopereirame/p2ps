@@ -159,6 +159,32 @@ int install_poll(int all_read, char *err, size_t errlen)
     return p.transferred >= p.length ? INSTALL_DONE : INSTALL_RUNNING;
 }
 
+/* The start of the kernel's struct statfs (FreeBSD 9). The toolchain's own
+ * is the one of Linux. */
+typedef struct {
+    uint32_t version, type;
+    uint64_t flags, block_size, io_size, blocks, blocks_free;
+    int64_t blocks_available;
+    uint8_t rest[1024];
+} kernel_statfs;
+
+int _fstatfs(int fd, kernel_statfs *);
+
+int64_t install_free_space(void)
+{
+    /* /data is on the same disk as the games (/user). */
+    kernel_statfs st;
+    int rc, fd = sceKernelOpen("/data", 0, 0);
+    if (fd < 0)
+        return -1;
+    memset(&st, 0, sizeof(st));
+    rc = _fstatfs(fd, &st);
+    sceKernelClose(fd);
+    if (rc != 0 || st.block_size == 0)
+        return -1;
+    return st.blocks_available > 0 ? st.blocks_available * (int64_t)st.block_size : 0;
+}
+
 void install_cancel(void)
 {
     if (task >= 0) {

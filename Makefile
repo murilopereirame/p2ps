@@ -1,5 +1,5 @@
 # PS4 build of p2f (OpenOrbis PS4 Toolchain).
-#   scripts/fetch_deps.sh            # p2f-lib submodule + its sources, font8x8
+#   scripts/fetch_deps.sh            # p2f-lib submodule + its sources, lwIP, wireguard-lwip
 #   export OO_PS4_TOOLCHAIN=/path/to/PS4Toolchain
 #   make            -> IV0000-PTOF00001_00-P2FDOWNLOADER000.pkg
 #
@@ -38,7 +38,7 @@ export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT := 1
 
 BUILD       := build/ps4
 P2FLIB      := p2f-lib
-FONT        := third_party/font8x8
+CJSON       := $(P2FLIB)/third_party/cJSON
 
 LIBS        := -lc -lkernel -lSceVideoOut -lScePad -lSceUserService \
                -lSceSystemService -lSceNet -lSceNetCtl
@@ -48,12 +48,13 @@ include wg/wg.mk
 
 CFLAGS      := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -O2 \
                -isysroot $(TOOLCHAIN) -isystem $(TOOLCHAIN)/include \
-               -Ips4 -I$(P2FLIB)/include -I$(FONT) $(WG_INC) -DP2F_PS4
+               -Ips4 -I$(P2FLIB)/include -I$(CJSON) \
+               -isystem third_party/stb $(WG_INC) -DP2F_PS4 -DP2PS_VERSION='"$(VERSION)"'
 LDFLAGS     := -m elf_x86_64 -pie --script $(TOOLCHAIN)/link.x --eh-frame-hdr \
                -L$(TOOLCHAIN)/lib $(LIBS) $(TOOLCHAIN)/lib/crt1.o
 
-SRC         := ps4/main.c ps4/gfx.c ps4/install_ps4.c ps4/pkg.c ps4/platform_ps4.c \
-               ps4/retry.c ps4/stream.c $(WG_SRC)
+SRC         := ps4/main.c ps4/fonts.c ps4/gfx.c ps4/install_ps4.c ps4/meta.c ps4/pkg.c \
+               ps4/platform_ps4.c ps4/retry.c ps4/stream.c ps4/video_ps4.c $(WG_SRC)
 OBJS        := $(patsubst %.c,$(BUILD)/%.o,$(SRC))
 LIBP2F      := $(P2FLIB)/build/ps4/libp2f.a
 
@@ -122,7 +123,10 @@ $(LIBP2F): FORCE
 	  { echo "p2f-lib is missing: run scripts/fetch_deps.sh"; exit 1; }
 	$(MAKE) -C $(P2FLIB) ps4 PS4_CC=$(CC) PS4_AR=$(AR) OO_PS4_TOOLCHAIN=$(TOOLCHAIN)
 
-$(OBJS): $(P2FLIB)/include/p2f.h
+$(OBJS): $(P2FLIB)/include/p2f.h $(wildcard ps4/*.h)
+# The font files are part of the program, and the version is on the screen.
+$(BUILD)/ps4/fonts.o: $(wildcard assets/fonts/*.ttf)
+$(BUILD)/ps4/main.o: Makefile
 
 clean:
 	rm -rf $(BUILD) $(CONTENT_ID).pkg $(P2FLIB)/build/ps4

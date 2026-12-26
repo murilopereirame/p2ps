@@ -25,11 +25,12 @@ that is only on your VPN.
 
 | Path | Contents |
 |---|---|
-| `ps4/` | The PS4 app: screen, controller, download queue, `stream.c` and `install_ps4.c` (installs while downloading), and `platform_ps4.c` (the p2f-lib platform hooks: random, DNS, sleep, clock). |
+| `ps4/` | The PS4 app: `main.c` (screens, controller, download queue), `gfx.c` (drawing) and `video_ps4.c` (the screen), `meta.c` (reads names and covers from packages on the server), `stream.c` and `install_ps4.c` (installs while downloading), and `platform_ps4.c` (the p2f-lib platform hooks: random, DNS, sleep, clock). |
+| `assets/`, `third_party/stb/` | The icon and the fonts; the image and font readers. |
 | `wg/` | The WireGuard tunnel: the lwIP port, the WireGuard glue around wireguard-lwip, the `.conf` reader, and the p2f-lib network hooks. |
 | `tests/wg/` | Desktop tests of the tunnel against wireguard-go (`run.sh`). |
 | `p2f-lib/` | p2f-lib as a git submodule, pinned to one commit. `make` builds its PS4 library from source. |
-| `scripts/fetch_deps.sh` | Checks out the submodule, fetches p2f-lib's own sources (mbedTLS, cJSON), the font, lwIP and wireguard-lwip. |
+| `scripts/fetch_deps.sh` | Checks out the submodule, fetches p2f-lib's own sources (mbedTLS, cJSON), lwIP and wireguard-lwip. |
 | `Makefile` | PS4 build (`.pkg`). |
 | `.github/workflows/build-pkg.yml` | CI: builds the `.pkg` on merges to `main`, on releases and on demand. |
 | `.github/workflows/test.yml` | CI: the WireGuard tests on pull requests and merges to `main`. |
@@ -46,7 +47,7 @@ that is only on your VPN.
 ```sh
 git clone --recurse-submodules https://github.com/murilopereirame/p2ps.git
 cd p2ps
-scripts/fetch_deps.sh                       # submodule + mbedTLS, cJSON, font8x8, lwIP, wireguard-lwip
+scripts/fetch_deps.sh                       # submodule + mbedTLS, cJSON, lwIP, wireguard-lwip
 export OO_PS4_TOOLCHAIN=/path/to/PS4Toolchain
 make                                        # -> IV0000-PTOF00001_00-P2FDOWNLOADER000.pkg
 ```
@@ -107,8 +108,16 @@ addresses outside `AllowedIPs`, a preshared key, a wrong key and a broken
    Make the token on the server with `node src/server/cli.ts add-token <user> <name>`.
 3. Start the app again.
 
-L1 and R1 switch between the file list and the queue. The bottom panel always
-shows the download in progress and the next item in the queue.
+L1 and R1 switch between the file list and the queue. The strip at the
+bottom always shows the download or install in progress and what comes next.
+
+The panel on the right shows the item under the cursor. For a `.pkg` that is
+its cover, name, version, title ID, size and the space left after installing.
+The app reads these from the package on the server, after the cursor rests on
+it for a moment. The first time, the server has to hash the whole file before
+it can send anything, so the details of a large package can take a while; the
+panel says so. Covers and names are kept in `/data/p2f/covers` (at most
+512 files, safe to delete).
 
 File list:
 
@@ -242,7 +251,7 @@ PersistentKeepalive = 25          # optional
 
 - Keep the app in the foreground. The PS4 suspends apps in the background.
 - A USB drive is at `/mnt/usb0`. FAT32 cannot keep files larger than 4 GB. Use exFAT.
-- Text on screen uses an 8x8 font with Latin-1 characters. Other characters show as `?`.
+- The font (Figtree) has Latin characters. Others, such as Japanese, show as `?`.
 
 ## Retries
 
@@ -270,7 +279,9 @@ git add p2f-lib && git commit -m "Use p2f-lib 0.4.0"
 
 - This code: MIT (same as p2f-lib).
 - p2f-lib bundles mbedTLS (Apache-2.0), cJSON (MIT) and the Mozilla CA list
-  (MPL-2.0); see its `THIRD_PARTY.md`. font8x8: public domain.
+  (MPL-2.0); see its `THIRD_PARTY.md`. The font is Figtree (SIL Open Font License 1.1,
+  `assets/fonts/OFL.txt`). `third_party/stb/` (stb_image, stb_truetype) is
+  public domain.
 - The WireGuard tunnel uses lwIP (BSD-3-Clause) and wireguard-lwip
   (BSD-3-Clause); `wg/wireguardif.c` is a changed copy of the latter's
   file, with its license header kept.

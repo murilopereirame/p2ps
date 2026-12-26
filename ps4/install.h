@@ -8,6 +8,7 @@
 #define INSTALL_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include "pkg.h"
 
@@ -27,6 +28,9 @@ enum {
 /* How the install goes. all_read: the console has read the whole package,
  * so a "done" is about this install, not about an older copy of the game. */
 int install_poll(int all_read, char *err, size_t errlen);
+
+/* Bytes free where the console puts games, or -1 if it does not say. */
+int64_t install_free_space(void);
 
 /* Stop the install and take it off the console's list. */
 void install_cancel(void);

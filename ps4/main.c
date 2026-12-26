@@ -11,11 +11,14 @@
  *   wireguard = /data/p2f/wg.conf       (optional: reach the server through
  *                                        a WireGuard tunnel; a wg-quick
  *                                        style file with one [Peer])
+ *   auto_install = 1                    (optional: X on a .pkg installs it
+ *                                        instead of downloading it)
  *
  * Controls (L1 / R1 switch between the file list and the queue):
  *   Files:  Up/Down move   Left/Right page   X open folder / queue file
  *           Triangle queue this folder   O parent folder
  *           Square pause the current download   Options refresh
+ *           R2 install this .pkg (or all in this folder) while it downloads
  *   Queue:  X pause / resume   Square cancel (remove)   Triangle download next
  *           L2 / R2 move up / down   Options clear finished   O back to files
  */
@@ -34,8 +37,12 @@
 #include <orbis/UserService.h>
 
 #include "gfx.h"
+#include "install.h"
 #include "p2f.h"
+#include "p2f_platform.h"
+#include "pkg.h"
 #include "retry.h"
+#include "stream.h"
 #include "wg_tunnel.h"
 
 #define APP_DIR     "/data/p2f"
@@ -62,6 +69,7 @@
 
 static char cfg_url[512], cfg_token[256], cfg_dest[512] = APP_DIR "/downloads";
 static char cfg_ca[512], cfg_dns[64], cfg_wg[512];
+static int cfg_auto_install;
 static uint64_t cfg_retry_expire = RETRY_EXPIRE_DEFAULT;
 
 static void trim(char *s)
@@ -99,7 +107,10 @@ static int load_config(void)
                   "# wireguard = " APP_DIR "/wg.conf\n"
                   "# Seconds a failed try counts toward the 8-try limit before\n"
                   "# it expires (0 = never expire):\n"
-                  "# retry_expire = 600\n", f);
+                  "# retry_expire = 600\n"
+                  "# X on a .pkg file installs it while it downloads (no .pkg is\n"
+                  "# saved). Without this, use R2 for that:\n"
+                  "# auto_install = 1\n", f);
             fclose(f);
         }
         return -1;
@@ -124,6 +135,8 @@ static int load_config(void)
             snprintf(cfg_dns, sizeof(cfg_dns), "%s", eq + 1);
         else if (strcasecmp(line, "wireguard") == 0)
             snprintf(cfg_wg, sizeof(cfg_wg), "%s", eq + 1);
+        else if (strcasecmp(line, "auto_install") == 0)
+            cfg_auto_install = atoi(eq + 1) != 0;
         else if (strcasecmp(line, "retry_expire") == 0 && eq[1]) {
             char *end;
             long v = strtol(eq + 1, &end, 10);
@@ -201,6 +214,8 @@ enum { Q_WAITING, Q_ACTIVE, Q_PAUSED, Q_DONE, Q_FAILED };
 typedef struct {
     int id;
     int state;
+    int install;         /* install the .pkg as it comes; do not save it */
+    int deferred;        /* it let other packages go first, once */
     int64_t size;        /* from the listing; -1 for a folder or unknown */
     uint64_t done;       /* bytes at the last pause / finish */
     uint64_t total;
@@ -217,6 +232,7 @@ static int q_count, q_next_id = 1;
 static struct {
     int active;
     int id;              /* the queue item in progress */
+    int install;         /* it is an install */
     char name[512];
     p2f_progress prog;
     retry_log fails;     /* recent failed tries; they expire over time */
@@ -265,6 +281,13 @@ static void q_move(int from, int to)
     queue[to] = t;
 }
 
+/* Does it come back paused? A failed install does: it would start again from
+ * zero each time the app starts. */
+static int saved_paused(const q_item *q)
+{
+    return q->state == Q_PAUSED || (q->state == Q_FAILED && q->install);
+}
+
 static void q_save(void)
 {
     FILE *f = fopen(QUEUE_PATH ".tmp", "w");
@@ -276,14 +299,14 @@ static void q_save(void)
         if (q->state == Q_DONE)
             continue;
         /* An interrupted download comes back as waiting. */
-        fprintf(f, "%c\t%lld\t%s\n", q->state == Q_PAUSED ? 'P' : 'W',
-                (long long)q->size, q->remote);
+        fprintf(f, "%c%s\t%lld\t%s\n", saved_paused(q) ? 'P' : 'W',
+                q->install ? "I" : "", (long long)q->size, q->remote);
     }
     fclose(f);
     rename(QUEUE_PATH ".tmp", QUEUE_PATH);
 }
 
-static int q_add(const char *remote, int64_t size, int state)
+static int q_add(const char *remote, int64_t size, int state, int install)
 {
     q_item *q;
     int i;
@@ -292,6 +315,8 @@ static int q_add(const char *remote, int64_t size, int state)
         if (strcmp(queue[i].remote, remote) == 0 && queue[i].state != Q_DONE) {
             if (queue[i].state == Q_PAUSED || queue[i].state == Q_FAILED)
                 queue[i].state = Q_WAITING;
+            if (queue[i].state == Q_WAITING)
+                queue[i].install = install;
             return 1;
         }
     }
@@ -307,6 +332,7 @@ static int q_add(const char *remote, int64_t size, int state)
     memset(q, 0, sizeof(*q));
     q->id = q_next_id++;
     q->state = state;
+    q->install = install;
     q->size = size;
     snprintf(q->remote, sizeof(q->remote), "%s", remote);
     return 1;
@@ -326,18 +352,19 @@ static void q_load(void)
         if (!t2 || !t2[1])
             continue;
         *t2 = '\0';
-        q_add(t2 + 1, strtoll(t1 + 1, NULL, 10), line[0] == 'P' ? Q_PAUSED : Q_WAITING);
+        q_add(t2 + 1, strtoll(t1 + 1, NULL, 10), line[0] == 'P' ? Q_PAUSED : Q_WAITING,
+              line[1] == 'I');
     }
     fclose(f);
 }
 
 /* ---- Queue actions (UI thread) ---------------------------------------- */
 
-static int queue_push(const char *remote, int64_t size)
+static int queue_push(const char *remote, int64_t size, int install)
 {
     int ok;
     pthread_mutex_lock(&lock);
-    ok = q_add(remote, size, Q_WAITING);
+    ok = q_add(remote, size, Q_WAITING, install);
     if (ok) {
         q_save();
         pthread_cond_signal(&wake);
@@ -346,15 +373,19 @@ static int queue_push(const char *remote, int64_t size)
     return ok;
 }
 
+static void set_status(uint32_t color, const char *fmt, ...);
+
 /* Pause a waiting or downloading item; resume a paused or failed one. */
 static void queue_toggle(int id)
 {
-    int i;
+    int i, refused = 0;
     pthread_mutex_lock(&lock);
     i = q_find(id);
     if (i >= 0) {
         q_item *q = &queue[i];
-        if (q->state == Q_ACTIVE || q->state == Q_WAITING) {
+        if (q->state == Q_ACTIVE && q->install) {
+            refused = 1;  /* it would have to start again from zero */
+        } else if (q->state == Q_ACTIVE || q->state == Q_WAITING) {
             if (q->state == Q_ACTIVE && dl.active && dl.id == id) {
                 q->done = dl.prog.bytes_done;
                 q->total = dl.prog.bytes_total;
@@ -369,6 +400,8 @@ static void queue_toggle(int id)
         pthread_cond_signal(&wake);
     }
     pthread_mutex_unlock(&lock);
+    if (refused)
+        set_status(C_WARN, "An install cannot be paused (Square in the queue cancels it)");
 }
 
 /* Take an item out of the queue (stops it first if it is downloading). */
@@ -479,6 +512,210 @@ static p2f_client *make_client(int timeout_ms)
     return c;
 }
 
+/* Back off 2, 4, 8 ... 30 s after failed try n; pause or cancel stops it. */
+static void back_off(int n)
+{
+    int s = 2 << (n - 1), k;
+    if (s > 30)
+        s = 30;
+    for (k = 0; k < s * 10 && !dl.cancel; k++)
+        sceKernelUsleep(100000);
+}
+
+/* Note a failed try. Returns how many count now. */
+static int count_failure(const char *remote, const char *why)
+{
+    int n;
+    pthread_mutex_lock(&lock);
+    n = retry_fail(&dl.fails, now_s(), cfg_retry_expire);
+    pthread_mutex_unlock(&lock);
+    log_line("retry %d/%d for %s: %s", n, MAX_TRIES, remote, why);
+    if (n < MAX_TRIES)
+        set_status(C_DIM, "Retry %d/%d: %s", n, MAX_TRIES, why);
+    return n;
+}
+
+/*
+ * Each failed try counts for cfg_retry_expire seconds and then expires, so
+ * a long download that fails now and then keeps going, while one that fails
+ * MAX_TRIES times within that time gives up.
+ */
+static int download_item(p2f_client *c, const char *remote, char *why, size_t whylen)
+{
+    /* prepare_timeout_ms 0: wait for the server as long as it takes. */
+    p2f_download_opts opts = { on_progress, NULL, 1, 30000, 0 };
+    int rc, n;
+
+    for (;;) {
+        rc = p2f_download_path(c, remote, cfg_dest, &opts, NULL, 0);
+        snprintf(why, whylen, "%s", p2f_last_error(c));
+        if (rc == P2F_OK || rc == P2F_ERR_ABORT || !p2f_is_retryable(rc))
+            return rc;
+        n = count_failure(remote, why);
+        if (n >= MAX_TRIES)
+            return rc;
+        back_off(n);
+        if (dl.cancel)
+            return P2F_ERR_ABORT;
+    }
+}
+
+/* ---- Streamed install --------------------------------------------------- */
+
+/*
+ * Install a .pkg while it downloads: stream.c serves the file on this
+ * console and the console's installer (install.h) reads it from there. The
+ * package itself is never saved, so only the installed game takes space.
+ */
+#define INSTALL_SILENT_MS 180000   /* the console says nothing and reads nothing */
+#define INSTALL_STUCK_MS  1800000  /* it says it works on it, but nothing moves */
+#define INSTALL_LATER 1            /* let the packages behind it go first */
+
+static p2f_client *stream_client(void)
+{
+    return make_client(15000);
+}
+
+static int cancelled(void)
+{
+    return dl.cancel;
+}
+
+static stream *pkg_stream;  /* what read_pkg reads from */
+
+static int read_pkg(void *user, uint64_t off, void *buf, size_t len)
+{
+    (void)user;
+    return stream_read(pkg_stream, off, buf, len, cancelled);
+}
+
+/* Is another package waiting behind this one? */
+static int installs_waiting(void)
+{
+    int i, n = 0;
+    pthread_mutex_lock(&lock);
+    for (i = 0; i < q_count; i++)
+        n += queue[i].state == Q_WAITING && queue[i].install;
+    pthread_mutex_unlock(&lock);
+    return n;
+}
+
+static void show_stream(const stream_stats *st)
+{
+    pthread_mutex_lock(&lock);
+    memset(&dl.prog, 0, sizeof(dl.prog));
+    dl.prog.files_total = 1;
+    dl.prog.bytes_total = st->size;
+    /* The installer reads a few parts twice. */
+    dl.prog.bytes_done = st->sent < st->size ? st->sent : st->size;
+    pthread_mutex_unlock(&lock);
+}
+
+/* Feed the installer until it is done. */
+static int follow_install(stream *s, const char *remote, char *why, size_t whylen)
+{
+    stream_stats st;
+    uint64_t sent = 0, moved = p2f_platform_now_ms(), polled = 0, still;
+    unsigned failures = 0;
+    int state = INSTALL_UNKNOWN, finishing = 0;
+
+    for (;;) {
+        sceKernelUsleep(200000);
+        if (dl.cancel)
+            return P2F_ERR_ABORT;
+        stream_get_stats(s, &st);
+        show_stream(&st);
+        if (st.fatal) {
+            snprintf(why, whylen, "%s", st.error);
+            return P2F_ERR_HTTP;
+        }
+        if (st.failures != failures) {
+            failures = st.failures;
+            snprintf(why, whylen, "%s", st.error);
+            if (count_failure(remote, st.error) >= MAX_TRIES)
+                return P2F_ERR_NET;
+        }
+        /* Waiting for our server is not the installer's fault. */
+        if (st.sent != sent || st.waiting)
+            moved = p2f_platform_now_ms();
+        sent = st.sent;
+        if (sent >= st.size && !finishing) {
+            finishing = 1;
+            set_status(C_DIM, "The PS4 finishes the install...");
+        }
+
+        if (p2f_platform_now_ms() - polled < 1000)
+            continue;
+        polled = p2f_platform_now_ms();
+        state = install_poll(sent >= st.size, why, whylen);
+        if (state == INSTALL_DONE)
+            return P2F_OK;
+        if (state == INSTALL_FAILED)
+            return P2F_ERR_IO;
+        still = polled > moved ? polled - moved : 0;
+        if (still < (state == INSTALL_RUNNING ? INSTALL_STUCK_MS : INSTALL_SILENT_MS))
+            continue;
+        if (sent >= st.size)
+            snprintf(why, whylen, "the PS4 took it all but did not confirm the install; "
+                                  "look for it on the home screen");
+        else
+            snprintf(why, whylen, "the PS4 installer stopped reading");
+        return P2F_ERR_IO;
+    }
+}
+
+static int install_item(const char *remote, int deferred, char *why, size_t whylen)
+{
+    p2f_download_opts opts = { on_progress, NULL, 1, 30000, 0 };
+    const char *name = strrchr(remote, '/') ? strrchr(remote, '/') + 1 : remote;
+    stream_stats st;
+    pkg_info pkg;
+    stream *s = NULL;
+    int rc, n;
+
+    for (;;) {
+        rc = stream_open(&s, stream_client, remote, &opts, why, whylen);
+        if (rc == P2F_OK)
+            break;
+        if (rc == P2F_ERR_ABORT || !p2f_is_retryable(rc))
+            return rc;
+        n = count_failure(remote, why);
+        if (n >= MAX_TRIES)
+            return rc;
+        back_off(n);
+        if (dl.cancel)
+            return P2F_ERR_ABORT;
+    }
+    stream_get_stats(s, &st);
+    show_stream(&st);
+
+    pkg_stream = s;
+    if (pkg_read_info(read_pkg, NULL, st.size, &pkg, why, whylen) != 0) {
+        stream_get_stats(s, &st);
+        if (!why[0])
+            snprintf(why, whylen, "%s", st.error);
+        rc = dl.cancel ? P2F_ERR_ABORT : P2F_ERR_PROTO;
+    } else if (pkg.kind != PKG_GAME && !deferred && installs_waiting()) {
+        /* An update or DLC needs its game, which may be behind it. */
+        rc = INSTALL_LATER;
+    } else {
+        log_line("install %s: %s, %s %s", remote, pkg.content_id, pkg.ps5 ? "PS5" : "PS4",
+                 pkg.kind == PKG_GAME ? "game" : pkg.kind == PKG_PATCH ? "update" : "DLC");
+        set_status(C_DIM, "Installing: %s", name);
+        if (install_start(stream_url(s), &pkg, name, cancelled, why, whylen) != 0) {
+            rc = dl.cancel ? P2F_ERR_ABORT : P2F_ERR_IO;
+        } else {
+            rc = follow_install(s, remote, why, whylen);
+            if (rc != P2F_OK)
+                install_cancel();
+        }
+    }
+    stream_close(s);
+    return rc;
+}
+
+/* ---- Worker ------------------------------------------------------------- */
+
 static void *worker(void *arg)
 {
     p2f_client *c;
@@ -492,9 +729,8 @@ static void *worker(void *arg)
 
     for (;;) {
         char remote[1024];
-        int rc = P2F_OK, id, i, state = -1;
-        /* prepare_timeout_ms 0: wait for the server as long as it takes. */
-        p2f_download_opts opts = { on_progress, NULL, 1, 30000, 0 };
+        char why[512];
+        int rc, id, i, state = -1, install, deferred;
 
         pthread_mutex_lock(&lock);
         while ((i = q_first_waiting()) < 0)
@@ -502,7 +738,10 @@ static void *worker(void *arg)
         queue[i].state = Q_ACTIVE;
         id = queue[i].id;
         snprintf(remote, sizeof(remote), "%s", queue[i].remote);
+        install = queue[i].install;
+        deferred = queue[i].deferred;
         dl.active = 1;
+        dl.install = install;
         dl.id = id;
         dl.cancel = 0;
         retry_reset(&dl.fails);
@@ -511,40 +750,22 @@ static void *worker(void *arg)
         pthread_mutex_unlock(&lock);
 
         log_line("start %s", remote);
-        /* Each failed try counts for cfg_retry_expire seconds and then
-         * expires, so a long download that fails now and then keeps going,
-         * while one that fails MAX_TRIES times within that time gives up. */
-        for (;;) {
-            int n;
-            rc = p2f_download_path(c, remote, cfg_dest, &opts, NULL, 0);
-            if (rc == P2F_OK || rc == P2F_ERR_ABORT || !p2f_is_retryable(rc))
-                break;
-            pthread_mutex_lock(&lock);
-            n = retry_fail(&dl.fails, now_s(), cfg_retry_expire);
-            pthread_mutex_unlock(&lock);
-            log_line("retry %d/%d for %s: %s", n, MAX_TRIES, remote, p2f_last_error(c));
-            if (n >= MAX_TRIES)
-                break;
-            set_status(C_DIM, "Retry %d/%d: %s", n, MAX_TRIES, p2f_last_error(c));
-            {   /* Back off 2, 4, 8 ... 30 s; pause or cancel stops the wait. */
-                int s = 2 << (n - 1), k;
-                if (s > 30)
-                    s = 30;
-                for (k = 0; k < s * 10 && !dl.cancel; k++)
-                    sceKernelUsleep(100000);
-            }
-            if (dl.cancel) {
-                rc = P2F_ERR_ABORT;
-                break;
-            }
-        }
+        why[0] = '\0';
+        if (install)
+            rc = install_item(remote, deferred, why, sizeof(why));
+        else
+            rc = download_item(c, remote, why, sizeof(why));
 
         /* Record the result on the item, if it is still in the queue. */
         pthread_mutex_lock(&lock);
         i = q_find(id);
         if (i >= 0) {
             q_item *q = &queue[i];
-            if (rc == P2F_OK) {
+            if (rc == INSTALL_LATER) {
+                q->state = Q_WAITING;
+                q->deferred = 1;
+                q_move(i, q_count - 1);
+            } else if (rc == P2F_OK) {
                 q->state = Q_DONE;
                 q->done = q->total = dl.prog.bytes_total;
             } else if (rc == P2F_ERR_ABORT) {
@@ -557,9 +778,9 @@ static void *worker(void *arg)
                 q->state = Q_FAILED;
                 q->done = dl.prog.bytes_done;
                 q->total = dl.prog.bytes_total;
-                snprintf(q->note, sizeof(q->note), "%s", p2f_last_error(c));
+                snprintf(q->note, sizeof(q->note), "%s", why);
             }
-            state = q->state;
+            state = queue[q_find(id)].state;
             q_save();
         }
         dl.active = 0;
@@ -568,10 +789,13 @@ static void *worker(void *arg)
 
         if (rc == P2F_OK) {
             char msg[1100];
-            snprintf(msg, sizeof(msg), "Downloaded: %s", remote);
+            snprintf(msg, sizeof(msg), "%s: %s", install ? "Installed" : "Downloaded", remote);
             set_status(C_OK, "%s", msg);
             notify(msg);
             log_line("done %s", remote);
+        } else if (rc == INSTALL_LATER) {
+            set_status(C_DIM, "Later, after the games: %s", remote);
+            log_line("later %s", remote);
         } else if (rc == P2F_ERR_ABORT) {
             if (i < 0) {
                 set_status(C_DIM, "Cancelled: %s", remote);
@@ -582,7 +806,7 @@ static void *worker(void *arg)
             }
         } else {
             char msg[1300];
-            snprintf(msg, sizeof(msg), "Failed: %s - %s", remote, p2f_last_error(c));
+            snprintf(msg, sizeof(msg), "Failed: %s - %s", remote, why);
             set_status(C_ERR, "%s", msg);
             notify(msg);
             log_line("%s", msg);
@@ -669,6 +893,65 @@ static void go_parent(void)
             }
         }
     }
+}
+
+static int is_pkg(const char *name)
+{
+    size_t n = strlen(name);
+    /* "._x.pkg" is a file that macOS leaves next to x.pkg. */
+    return n > 4 && strcasecmp(name + n - 4, ".pkg") == 0 && strncmp(name, "._", 2) != 0;
+}
+
+/* Queue every .pkg in a folder and the folders in it for install. Returns
+ * how many, or -1 (the status line says why). */
+static int queue_packages(const char *dir, int depth)
+{
+    p2f_entry *e = NULL;
+    size_t n = 0, i;
+    int count = 0;
+
+    if (p2f_list(ui_client, dir, &e, &n) != P2F_OK) {
+        set_status(C_ERR, "%s", p2f_last_error(ui_client));
+        return -1;
+    }
+    qsort(e, n, sizeof(*e), cmp_entry);
+    for (i = 0; i < n && count >= 0; i++) {
+        char path[1024];
+        int more = 0;
+        snprintf(path, sizeof(path), "%s/%s", dir, e[i].name);
+        if (e[i].is_dir) {
+            more = depth < 8 ? queue_packages(path, depth + 1) : 0;
+        } else if (is_pkg(e[i].name)) {
+            more = queue_push(path, e[i].size, 1) ? 1 : -1;
+            if (more < 0)
+                set_status(C_ERR, "The queue is full (%d items)", MAX_QUEUE);
+        }
+        count = more < 0 ? -1 : count + more;
+    }
+    p2f_entries_free(e, n);
+    return count;
+}
+
+/* R2: install the .pkg, or every .pkg in the folder, under the cursor. */
+static void install_entry(const char *path, const p2f_entry *e)
+{
+    int n;
+    if (!e->is_dir) {
+        if (!is_pkg(e->name))
+            set_status(C_WARN, "Only .pkg files can be installed: %s", e->name);
+        else if (queue_push(path, e->size, 1))
+            set_status(C_DIM, "Queued to install: %s", path);
+        else
+            set_status(C_ERR, "The queue is full (%d items)", MAX_QUEUE);
+        return;
+    }
+    set_status(C_DIM, "Looking for packages in %s...", path);
+    draw();
+    n = queue_packages(path, 0);
+    if (n == 0)
+        set_status(C_WARN, "No .pkg files in %s", path);
+    else if (n > 0)
+        set_status(C_DIM, "Queued to install: %d package%s", n, n == 1 ? "" : "s");
 }
 
 /* ---- Drawing ---------------------------------------------------------- */
@@ -764,7 +1047,11 @@ static void draw_queue(const p2f_progress *prog, int active_id)
         uint64_t done = q->done, total = q->total;
         if (qtop + i == qsel)
             gfx_rect(70, row_y - 6, 1780, 34, C_SEL);
-        gfx_text(90, row_y, 3, state_color(q->state), state_name(q->state), 0);
+        gfx_text(90, row_y, 3, state_color(q->state),
+                 !q->install ? state_name(q->state) :
+                 q->state == Q_ACTIVE ? "INSTALLING" :
+                 q->state == Q_WAITING ? "TO INSTALL" :
+                 q->state == Q_DONE ? "INSTALLED" : state_name(q->state), 0);
         snprintf(buf, sizeof(buf), "%s%s", q->remote, q->size < 0 ? "/" : "");
         gfx_text(400, row_y, 3, q->state == Q_DONE ? C_DIM : C_TEXT, buf, 44);
 
@@ -790,7 +1077,7 @@ static void draw_queue(const p2f_progress *prog, int active_id)
 static void draw(void)
 {
     char buf[1100], a[32], b[32];
-    int i, active, retries, active_id, pending = 0, next = -1;
+    int i, active, install, retries, active_id, pending = 0, next = -1;
     uint64_t expires_in;
     p2f_progress prog;
     char name[512], status[512];
@@ -798,6 +1085,7 @@ static void draw(void)
 
     pthread_mutex_lock(&lock);
     active = dl.active;
+    install = dl.install;
     active_id = dl.id;
     retries = retry_count(&dl.fails, now_s(), cfg_retry_expire);
     expires_in = retry_next_expiry(&dl.fails, now_s(), cfg_retry_expire);
@@ -872,8 +1160,11 @@ static void draw(void)
         gfx_rect(90, 855, (int)(1740 * frac), 30, C_ACCENT);
         human(prog.bytes_done, a, sizeof(a));
         human(prog.bytes_total, b, sizeof(b));
-        snprintf(buf, sizeof(buf), "%5.1f%%   %s of %s   file %d/%d", frac * 100.0, a, b,
-                 prog.files_done + (prog.files_done < prog.files_total), prog.files_total);
+        if (install)
+            snprintf(buf, sizeof(buf), "%5.1f%%   %s of %s   installing", frac * 100.0, a, b);
+        else
+            snprintf(buf, sizeof(buf), "%5.1f%%   %s of %s   file %d/%d", frac * 100.0, a, b,
+                     prog.files_done + (prog.files_done < prog.files_total), prog.files_total);
         gfx_text(90, 900, 3, C_TEXT, buf, 0);
         human(speed_bps, a, sizeof(a));
         if (speed_bps > 0 && prog.bytes_total > prog.bytes_done) {
@@ -910,8 +1201,8 @@ static void draw(void)
     /* Footer. */
     if (view == VIEW_FILES)
         gfx_text(80, 1020, 2, C_DIM,
-                 "X open/queue   TRIANGLE queue folder   O back   SQUARE pause current   "
-                 "OPTIONS refresh   R1 queue", 0);
+                 "X open/queue  R2 install .pkg  TRIANGLE queue folder  O back  "
+                 "SQUARE pause current  OPTIONS refresh  R1 queue", 0);
     else
         gfx_text(80, 1020, 2, C_DIM,
                  "X pause/resume   SQUARE cancel   TRIANGLE download next   "
@@ -1073,13 +1364,20 @@ int main(void)
                 child_path(entries[sel].name, p, sizeof(p));
                 if (entries[sel].is_dir)
                     load_dir(p);
-                else if (queue_push(p, entries[sel].size))
+                else if (cfg_auto_install && is_pkg(entries[sel].name))
+                    install_entry(p, &entries[sel]);
+                else if (queue_push(p, entries[sel].size, 0))
                     set_status(C_DIM, "Queued: %s", p);
                 else
                     set_status(C_ERR, "The queue is full (%d items)", MAX_QUEUE);
             }
+            if ((pressed & ORBIS_PAD_BUTTON_R2) && n_entries > 0) {
+                char p[1024];
+                child_path(entries[sel].name, p, sizeof(p));
+                install_entry(p, &entries[sel]);
+            }
             if ((pressed & ORBIS_PAD_BUTTON_TRIANGLE) && cwd[0]) {
-                if (queue_push(cwd, -1))
+                if (queue_push(cwd, -1, 0))
                     set_status(C_DIM, "Queued folder: %s", cwd);
                 else
                     set_status(C_ERR, "The queue is full (%d items)", MAX_QUEUE);

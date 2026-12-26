@@ -17,14 +17,15 @@ From p2f-lib:
   it, which takes minutes for a big file. The app shows "Server is preparing
   the file" and waits (Square stops it) instead of failing.
 
-From this app: an optional [WireGuard](#wireguard) tunnel to reach a server
+From this app: [installing a `.pkg` while it downloads](#install-while-downloading),
+without saving it first, and an optional [WireGuard](#wireguard) tunnel to reach a server
 that is only on your VPN.
 
 ## Layout
 
 | Path | Contents |
 |---|---|
-| `ps4/` | The PS4 app: screen, controller, download queue, and `platform_ps4.c` (the p2f-lib platform hooks: random, DNS, sleep, clock). |
+| `ps4/` | The PS4 app: screen, controller, download queue, `stream.c` and `install_ps4.c` (installs while downloading), and `platform_ps4.c` (the p2f-lib platform hooks: random, DNS, sleep, clock). |
 | `wg/` | The WireGuard tunnel: the lwIP port, the WireGuard glue around wireguard-lwip, the `.conf` reader, and the p2f-lib network hooks. |
 | `tests/wg/` | Desktop tests of the tunnel against wireguard-go (`run.sh`). |
 | `p2f-lib/` | p2f-lib as a git submodule, pinned to one commit. `make` builds its PS4 library from source. |
@@ -101,6 +102,7 @@ addresses outside `AllowedIPs`, a preshared key, a wrong key and a broken
    # dns = 1.1.1.1                       # optional, see "Host names" below
    # wireguard = /data/p2f/wg.conf       # optional, see "WireGuard" below
    # retry_expire = 600                  # optional, see "Retries" below
+   # auto_install = 1                    # optional, see "Install while downloading"
    ```
    Make the token on the server with `node src/server/cli.ts add-token <user> <name>`.
 3. Start the app again.
@@ -119,6 +121,7 @@ File list:
 | O | Go to the parent folder. |
 | Square | Pause the current download (the bytes stay on disk). |
 | Options | Refresh the list. |
+| R2 | [Install](#install-while-downloading) the `.pkg` under the cursor while it downloads, or every `.pkg` in the folder under the cursor. |
 | R1 | Show the queue. |
 
 Queue (every item, in order, with its state: waiting, downloading, paused,
@@ -138,6 +141,30 @@ The app retries a failed download and resumes each time (see "Retries" below).
 The unfinished queue is kept in `/data/p2f/queue.txt`, so paused and waiting
 items are still there when you start the app again.
 The log is in `/data/p2f/p2f.log`.
+
+### Install while downloading
+
+R2 on a `.pkg` installs it straight from the server: the PS4's own installer
+reads the package from the app while the app downloads, checks and decrypts
+it. The `.pkg` is never saved, so only the installed game takes space.
+
+- R2 on a folder queues every `.pkg` in it and its subfolders. Updates and
+  DLC let the other packages in the queue go first, so that their game is
+  there before them.
+- With `auto_install = 1` in `config.ini`, X on a `.pkg` does the same. X on
+  other files, and Triangle on a folder, still download.
+- Only whole packages work (PS4 packages). Merge a split package (`_0.pkg`,
+  `_1.pkg`, ...) first. Game folders and disk images cannot be installed
+  this way; download them.
+- **Keep the app open and in front until it says "Installed".** The installer
+  gets its data from the app.
+- A dropped connection is retried while the installer waits. An install
+  cannot be paused, and one that was interrupted (the app was closed, the
+  PS4 went to rest mode) starts again from the beginning.
+- Every piece is checked before the installer gets it (SHA-1 of the encrypted
+  piece, from the server's torrent).
+- The server must be a version that sends piece hashes (any with download
+  repair).
 
 ### HTTPS
 

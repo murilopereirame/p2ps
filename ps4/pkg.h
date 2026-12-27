@@ -41,6 +41,10 @@ typedef struct {
  * missing or make no sense are left empty. */
 int pkg_read_about(pkg_read_fn read, void *user, const pkg_info *p, pkg_about *out);
 
+/* The name in a param.json (PS5) or param.sfo (PS4), or "". b has a 0 after
+ * its len bytes. */
+void pkg_param_name(const uint8_t *b, uint32_t len, char *out, size_t n);
+
 /* The title id (CUSA00000) in a content id, or "". */
 void pkg_title_id(const pkg_info *p, char out[10]);
 

@@ -25,7 +25,7 @@ that is only on your VPN.
 
 | Path | Contents |
 |---|---|
-| `ps4/` | The PS4 app: `main.c` (screens, controller, download queue), `gfx.c` (drawing) and `video_ps4.c` (the screen), `meta.c` (reads names and covers from packages on the server), `stream.c` and `install_ps4.c` (installs while downloading), and `platform_ps4.c` (the p2f-lib platform hooks: random, DNS, sleep, clock). |
+| `ps4/` | The PS4 app: `main.c` (screens, controller, download queue), `gfx.c` (drawing) and `video_ps4.c` (the screen), `meta.c` (reads names and covers from packages on the server), `stream.c` and `install_ps4.c` (installs while downloading), `power_ps4.c` (power and launching), and `platform_ps4.c` (the p2f-lib platform hooks: random, DNS, sleep, clock). |
 | `assets/`, `third_party/stb/` | The icon and the fonts; the image and font readers. |
 | `wg/` | The WireGuard tunnel: the lwIP port, the WireGuard glue around wireguard-lwip, the `.conf` reader, and the p2f-lib network hooks. |
 | `tests/wg/` | Desktop tests of the tunnel against wireguard-go (`run.sh`). |
@@ -132,6 +132,7 @@ File list:
 | Options | Refresh the list. |
 | R2 | [Install](#install-while-downloading) the `.pkg` under the cursor while it downloads, or every `.pkg` in the folder under the cursor. |
 | R1 | Show the queue. |
+| R3 | Choose what to do [when the queue is finished](#when-the-queue-is-finished) (also in the queue). |
 
 Queue (every item, in order, with its state: waiting, downloading, paused,
 failed or done):
@@ -150,6 +151,21 @@ The app retries a failed download and resumes each time (see "Retries" below).
 The unfinished queue is kept in `/data/p2f/queue.txt`, so paused and waiting
 items are still there when you start the app again.
 The log is in `/data/p2f/p2f.log`.
+
+### When the queue is finished
+
+R3 (press the right stick) opens a menu with what to do once the queue is
+finished: nothing, exit P2PS, enter rest mode, turn off, restart, launch an
+installed app or game, or launch an item of the queue.
+
+- It counts down 30 seconds first, with a notification. O stops it; adding
+  something to the queue puts it off until that is done too.
+- It happens once. After that the menu is back at "Do nothing".
+- A paused item is not finished, so it holds this back. A failed one does not.
+- Only an install can be launched from the queue, not a download. If it fails
+  or is taken out of the queue, nothing happens.
+- Turning off or restarting ends the jailbreak on most setups.
+- If the PS4 refuses, the screen and a notification say so.
 
 ### Install while downloading
 

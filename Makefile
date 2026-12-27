@@ -49,12 +49,14 @@ include wg/wg.mk
 CFLAGS      := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -O2 \
                -isysroot $(TOOLCHAIN) -isystem $(TOOLCHAIN)/include \
                -Ips4 -I$(P2FLIB)/include -I$(CJSON) \
-               -isystem third_party/stb $(WG_INC) -DP2F_PS4 -DP2PS_VERSION='"$(VERSION)"'
+               -isystem third_party/stb $(WG_INC) -DP2F_PS4 -DP2PS_VERSION='"$(VERSION)"' \
+               -DP2PS_TITLE_ID='"$(TITLE_ID)"'
 LDFLAGS     := -m elf_x86_64 -pie --script $(TOOLCHAIN)/link.x --eh-frame-hdr \
                -L$(TOOLCHAIN)/lib $(LIBS) $(TOOLCHAIN)/lib/crt1.o
 
-SRC         := ps4/main.c ps4/fonts.c ps4/gfx.c ps4/install_ps4.c ps4/meta.c ps4/pkg.c \
-               ps4/platform_ps4.c ps4/retry.c ps4/stream.c ps4/video_ps4.c $(WG_SRC)
+SRC         := ps4/main.c ps4/after.c ps4/fonts.c ps4/gfx.c ps4/install_ps4.c ps4/meta.c ps4/pkg.c \
+               ps4/platform_ps4.c ps4/power_ps4.c ps4/retry.c ps4/stream.c ps4/titles.c \
+               ps4/video_ps4.c $(WG_SRC)
 OBJS        := $(patsubst %.c,$(BUILD)/%.o,$(SRC))
 LIBP2F      := $(P2FLIB)/build/ps4/libp2f.a
 

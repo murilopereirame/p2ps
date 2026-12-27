@@ -758,7 +758,7 @@ static int install_item(const char *remote, int deferred, char *why, size_t whyl
     int rc, n;
 
     for (;;) {
-        rc = stream_open(&s, stream_client, remote, &opts, why, whylen);
+        rc = stream_open(&s, stream_client, remote, &opts, NULL, why, whylen);
         if (rc == P2F_OK)
             break;
         if (rc == P2F_ERR_ABORT || !p2f_is_retryable(rc))

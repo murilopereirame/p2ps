@@ -26,16 +26,26 @@ typedef struct {
     char error[256];      /* the last failure */
 } stream_stats;
 
+/* Where the reader finds the package. The path is secret. */
+typedef struct {
+    int port;
+    char path[64];
+} stream_address;
+
 /*
  * Open the remote file and start serving it. new_client makes a client for
  * the server; it is called from several threads. opts gives the progress
- * callback while the server prepares the file. Returns a P2F_ code; the
+ * callback while the server prepares the file. address (may be NULL) is the
+ * one of an earlier stream, so that a reader of that one can go on; if it is
+ * taken there is a new one (stream_get_address). Returns a P2F_ code; the
  * reason is in err.
  */
 int stream_open(stream **out, p2f_client *(*new_client)(void), const char *remote,
-                const p2f_download_opts *opts, char *err, size_t errlen);
+                const p2f_download_opts *opts, const stream_address *address,
+                char *err, size_t errlen);
 
 const char *stream_url(const stream *s);
+void stream_get_address(const stream *s, stream_address *out);
 
 /* Copy len bytes at off to buf. Waits for them. stop (may be NULL) is asked
  * now and then. Returns 0, or -1 (past the end, stopped, or fatal). */

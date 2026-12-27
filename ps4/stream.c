@@ -77,8 +77,9 @@ struct stream {
     reader readers[MAX_READERS + 1];  /* the last one is stream_read's */
     pthread_t fetchers[FETCHERS], acceptor;
     int nfetchers, accepting;
-    int listen_fd, port, quit;
-    char path[64], url[128];
+    int listen_fd, quit;
+    stream_address addr;
+    char url[128];
 
     uint64_t fail_ms;
     stream_stats st;
@@ -133,19 +134,31 @@ static int wanted(const stream *s, size_t *list)
     return n;
 }
 
-/* The next pieces to fetch with one request: their buffers in bufs. */
-static int claim(stream *s, size_t *first, uint8_t **bufs)
+/* One request to the server. Its thread owns the slots until their pieces
+ * are ready; after that they can already belong to somebody else. */
+typedef struct {
+    stream *s;
+    size_t first;
+    int count, ready;       /* the pieces get ready in order */
+    slot *slots[MAX_SLOTS];
+    uint8_t *bufs[MAX_SLOTS];
+} request;
+
+/* The next pieces to fetch with one request. Returns how many. */
+static int claim(stream *s, request *q)
 {
     size_t list[MAX_SLOTS];
-    int n = wanted(s, list), i, j, count = 0;
+    int n = wanted(s, list), i, j;
 
+    q->s = s;
+    q->count = q->ready = 0;
     for (i = 0; i < n && find_slot(s, list[i]); i++)
         ;
     if (i == n)
         return 0;
-    *first = list[i];
-    while (count < s->run) {
-        size_t piece = *first + (size_t)count;
+    q->first = list[i];
+    while (q->count < s->run) {
+        size_t piece = q->first + (size_t)q->count;
         if (!listed(list, n, piece) || find_slot(s, piece))
             break;
         for (j = 0; j < s->nslots; j++) {
@@ -158,23 +171,25 @@ static int claim(stream *s, size_t *first, uint8_t **bufs)
             break;
         s->slots[j].state = S_FETCHING;
         s->slots[j].piece = piece;
-        bufs[count++] = s->slots[j].buf;
+        q->slots[q->count] = &s->slots[j];
+        q->bufs[q->count++] = s->slots[j].buf;
     }
-    return count;
+    return q->count;
 }
 
 /* ---- Fetching ---------------------------------------------------------- */
 
 static int on_piece(void *user, size_t index, size_t bytes, int ready)
 {
-    stream *s = user;
+    request *q = user;
+    stream *s = q->s;
     int stop;
     pthread_mutex_lock(&s->lock);
     s->st.fetched += bytes;
     stop = s->quit;
     if (ready) {
         size_t list[MAX_SLOTS];
-        find_slot(s, index)->state = S_READY;
+        q->slots[q->ready++]->state = S_READY;
         pthread_cond_broadcast(&s->changed);
         /* The reader jumped: do not fetch the rest of this request. */
         if (!listed(list, wanted(s, list), index + 1))
@@ -197,26 +212,23 @@ static void *fetcher(void *arg)
         pthread_cond_broadcast(&s->changed);
     }
     while (!s->quit && !s->st.fatal) {
-        uint8_t *bufs[MAX_SLOTS];
-        size_t first = 0;
+        request q;
         uint64_t began;
-        int count = claim(s, &first, bufs), rc, i, wait = 0;
+        int rc, wait = 0;
 
-        if (count == 0) {
+        if (claim(s, &q) == 0) {
             pthread_cond_wait(&s->changed, &s->lock);
             continue;
         }
         pthread_mutex_unlock(&s->lock);
         began = p2f_platform_now_ms();
-        rc = p2f_file_fetch(c, s->file, first, (size_t)count, bufs, IDLE_MS, on_piece, s);
+        rc = p2f_file_fetch(c, s->file, q.first, (size_t)q.count, q.bufs, IDLE_MS,
+                            on_piece, &q);
         pthread_mutex_lock(&s->lock);
 
         /* What did not come is free for the next try, by any thread. */
-        for (i = 0; i < count; i++) {
-            slot *b = find_slot(s, first + (size_t)i);
-            if (b && b->state == S_FETCHING)
-                b->state = S_EMPTY;
-        }
+        while (q.ready < q.count)
+            q.slots[q.ready++]->state = S_EMPTY;
         if (rc == P2F_OK || rc == P2F_ERR_ABORT) {
             streak = 0;
         } else {
@@ -409,7 +421,7 @@ static int answer(reader *r, char *req)
     char head[512], *path, *end;
     const char *conn = header(req, "Connection");
     int is_head = strncmp(req, "HEAD ", 5) == 0, range, n, keep;
-    size_t plen = strlen(s->path);
+    size_t plen = strlen(s->addr.path);
     uint64_t a, b;
 
     if (!is_head && strncmp(req, "GET ", 4) != 0) {
@@ -422,7 +434,7 @@ static int answer(reader *r, char *req)
     keep = end && strncmp(end, " HTTP/1.1", 9) == 0 && !(conn && strncasecmp(conn, "close", 5) == 0);
     /* The path is secret, so that nothing else reads the file here. The
      * installer may add a query to it. */
-    if (strncmp(path, s->path, plen) != 0 || (path[plen] != ' ' && path[plen] != '?')) {
+    if (strncmp(path, s->addr.path, plen) != 0 || (path[plen] != ' ' && path[plen] != '?')) {
         const char *no = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         send_all(r->fd, no, strlen(no));
         return 0;
@@ -544,28 +556,54 @@ static void loopback(struct sockaddr_in *a, int port)
     a->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 }
 
-static int start_server(stream *s)
+/* Listen on the port (0: any free one) and keep it in s->addr. */
+static int open_listener(stream *s, int port)
 {
     struct sockaddr_in a;
     socklen_t len = sizeof(a);
-    uint8_t rnd[16];
-    int i;
-
-    if (p2f_platform_random(rnd, sizeof(rnd)) != 0)
-        return -1;
-    s->path[0] = '/';
-    for (i = 0; i < 16; i++)
-        snprintf(s->path + 1 + i * 2, 3, "%02x", rnd[i]);
-    strcat(s->path, "/package.pkg");
+    int one = 1;
 
     s->listen_fd = socket(AF_INET, SOCK_STREAM, 0);
-    loopback(&a, 0);  /* any free port */
-    if (s->listen_fd < 0 || bind(s->listen_fd, (struct sockaddr *)&a, sizeof(a)) != 0 ||
-        listen(s->listen_fd, MAX_READERS) != 0 ||
-        getsockname(s->listen_fd, (struct sockaddr *)&a, &len) != 0)
+    if (s->listen_fd < 0)
         return -1;
-    s->port = ntohs(a.sin_port);
-    snprintf(s->url, sizeof(s->url), "http://127.0.0.1:%d%s", s->port, s->path);
+    /* So that the port can be taken again while old connections to it are
+     * still closing. Both the old socket and the new one need it. */
+    setsockopt(s->listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    loopback(&a, port);
+    if (bind(s->listen_fd, (struct sockaddr *)&a, sizeof(a)) != 0 ||
+        listen(s->listen_fd, MAX_READERS) != 0 ||
+        getsockname(s->listen_fd, (struct sockaddr *)&a, &len) != 0) {
+        close(s->listen_fd);
+        s->listen_fd = -1;
+        return -1;
+    }
+    s->addr.port = ntohs(a.sin_port);
+    return 0;
+}
+
+static int start_server(stream *s, const stream_address *address)
+{
+    uint8_t rnd[16];
+    int i, again = -1;
+
+    for (i = 0; address && again != 0 && i < 10; i++) {
+        if (i > 0)
+            p2f_platform_sleep_ms(500);
+        again = open_listener(s, address->port);
+    }
+    if (again == 0) {
+        s->addr = *address;
+    } else {
+        if (p2f_platform_random(rnd, sizeof(rnd)) != 0)
+            return -1;
+        s->addr.path[0] = '/';
+        for (i = 0; i < 16; i++)
+            snprintf(s->addr.path + 1 + i * 2, 3, "%02x", rnd[i]);
+        strcat(s->addr.path, "/package.pkg");
+        if (open_listener(s, 0) != 0)
+            return -1;
+    }
+    snprintf(s->url, sizeof(s->url), "http://127.0.0.1:%d%s", s->addr.port, s->addr.path);
     s->accepting = start_thread(&s->acceptor, acceptor, s) == 0;
     return s->accepting ? 0 : -1;
 }
@@ -573,7 +611,8 @@ static int start_server(stream *s)
 /* ---- Open and close ----------------------------------------------------- */
 
 int stream_open(stream **out, p2f_client *(*new_client)(void), const char *remote,
-                const p2f_download_opts *opts, char *err, size_t errlen)
+                const p2f_download_opts *opts, const stream_address *address,
+                char *err, size_t errlen)
 {
     stream *s = calloc(1, sizeof(*s));
     p2f_client *c = new_client();
@@ -628,7 +667,7 @@ int stream_open(stream **out, p2f_client *(*new_client)(void), const char *remot
     if (s->run < 1)
         s->run = 1;
 
-    if (start_server(s) != 0) {
+    if (start_server(s, address) != 0) {
         snprintf(err, errlen, "the local server could not start (errno %d)", errno);
         rc = P2F_ERR_IO;
         goto fail;
@@ -656,6 +695,11 @@ const char *stream_url(const stream *s)
     return s->url;
 }
 
+void stream_get_address(const stream *s, stream_address *out)
+{
+    *out = s->addr;
+}
+
 void stream_get_stats(stream *s, stream_stats *out)
 {
     int i;
@@ -680,7 +724,7 @@ void stream_close(stream *s)
     if (s->accepting) {  /* wake accept() */
         struct sockaddr_in a;
         int fd = socket(AF_INET, SOCK_STREAM, 0);
-        loopback(&a, s->port);
+        loopback(&a, s->addr.port);
         connect(fd, (struct sockaddr *)&a, sizeof(a));
         pthread_join(s->acceptor, NULL);
         close(fd);

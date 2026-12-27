@@ -173,6 +173,26 @@ static void read_json(const char *text, pkg_about *out)
     cJSON_Delete(root);
 }
 
+/* A name can have line breaks. */
+static void one_line(char *s)
+{
+    for (; *s; s++)
+        if ((unsigned char)*s < 32)
+            *s = ' ';
+}
+
+void pkg_param_name(const uint8_t *b, uint32_t len, char *out, size_t n)
+{
+    pkg_about about;
+    memset(&about, 0, sizeof(about));
+    if (len >= 4 && memcmp(b, "\0PSF", 4) == 0)
+        snprintf(about.name, sizeof(about.name), "%s", sfo_text(b, len, "TITLE"));
+    else
+        read_json((const char *)b, &about);
+    one_line(about.name);
+    snprintf(out, n, "%s", about.name);
+}
+
 int pkg_read_about(pkg_read_fn read, void *user, const pkg_info *p, pkg_about *out)
 {
     uint64_t room = p->size - p->base;
@@ -209,10 +229,7 @@ int pkg_read_about(pkg_read_fn read, void *user, const pkg_info *p, pkg_about *o
             }
         }
     }
-    /* A name can have line breaks. */
-    for (i = 0; out->name[i]; i++)
-        if ((unsigned char)out->name[i] < 32)
-            out->name[i] = ' ';
+    one_line(out->name);
     rc = 0;
 out:
     free(table);

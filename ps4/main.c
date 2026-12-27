@@ -14,7 +14,8 @@
  *   auto_install = 1                    (optional: X on a .pkg installs it
  *                                        instead of downloading it)
  *
- * Controls (L1 / R1 switch between the file list and the queue):
+ * Controls (L1 / R1 switch between the file list and the queue, R3 opens the
+ * menu of what to do when the queue is finished):
  *   Files:  Up/Down move   Left/Right page   X open folder / queue file
  *           Triangle queue this folder   O parent folder
  *           Square pause the current download   Options refresh
@@ -36,14 +37,17 @@
 #include <orbis/SystemService.h>
 #include <orbis/UserService.h>
 
+#include "after.h"
 #include "gfx.h"
 #include "install.h"
 #include "meta.h"
 #include "p2f.h"
 #include "p2f_platform.h"
 #include "pkg.h"
+#include "power.h"
 #include "retry.h"
 #include "stream.h"
+#include "titles.h"
 #include "video_ps4.h"
 #include "wg_tunnel.h"
 
@@ -51,6 +55,7 @@
 #define CONFIG_PATH APP_DIR "/config.ini"
 #define LOG_PATH    APP_DIR "/p2f.log"
 #define QUEUE_PATH  APP_DIR "/queue.txt"
+#define AFTER_PATH  APP_DIR "/after.txt"
 #define MAX_QUEUE   64
 #define MAX_TRIES   8      /* failures counted at once before giving up */
 #define RETRY_EXPIRE_DEFAULT 600 /* seconds a failure keeps counting */
@@ -230,6 +235,7 @@ typedef struct {
     uint64_t done;       /* bytes at the last pause / finish */
     uint64_t total;
     char remote[1024];
+    char title_id[10];   /* of the package, once its install began */
     char note[160];      /* why it failed */
 } q_item;
 
@@ -250,6 +256,14 @@ static struct {
     char status[512];
     uint32_t status_color;
 } dl;
+
+/* What to do when the queue is finished. */
+static struct {
+    after_choice what;
+    int worked;          /* an item came to its end since that was chosen */
+    uint64_t at;         /* when it happens; 0: the queue is not finished */
+    int close;           /* the app has to end */
+} after;
 
 /* All q_* helpers below run with `lock` held. */
 
@@ -368,6 +382,16 @@ static void q_load(void)
     fclose(f);
 }
 
+/* Set, save and start to wait for it. NULL: nothing. */
+static void after_set(const after_choice *c)
+{
+    static const after_choice nothing;
+    after.what = c ? *c : nothing;
+    after.worked = 0;
+    after.at = 0;
+    after_save(AFTER_PATH, &after.what);
+}
+
 /* ---- Queue actions (UI thread) ---------------------------------------- */
 
 static int queue_push(const char *remote, int64_t size, int install)
@@ -425,6 +449,9 @@ static void queue_cancel(int id)
             dl.cancel = 1;
         q_remove_at(i);
         q_save();
+        /* It was to be started at the end, and is not installed. */
+        if (after.what.action == AFTER_ITEM && after.what.item == id && !after.what.title_id[0])
+            after_set(NULL);
     }
     pthread_mutex_unlock(&lock);
 }
@@ -484,6 +511,40 @@ static void queue_pause_active(void)
     pthread_mutex_unlock(&lock);
     if (id)
         queue_toggle(id);
+}
+
+/* Choose what to do, once, when the queue is finished (AFTER_*). item: for
+ * AFTER_ITEM, an install in the queue. title_id: for AFTER_APP. name: of what
+ * starts. Returns 0 if that cannot be chosen. */
+static int queue_after(int action, int item, const char *title_id, const char *name)
+{
+    after_choice c;
+    int i, ok = action >= AFTER_NOTHING && action < AFTER_COUNT;
+
+    memset(&c, 0, sizeof(c));
+    c.action = action;
+    if (action == AFTER_APP) {
+        ok = after_good_title(title_id);
+        snprintf(c.title_id, sizeof(c.title_id), "%.9s", title_id);
+        after_set_name(&c, name[0] ? name : title_id);
+    }
+    pthread_mutex_lock(&lock);
+    if (action == AFTER_ITEM) {
+        i = q_find(item);
+        ok = i >= 0 && queue[i].install && queue[i].state != Q_FAILED;
+        if (ok) {
+            const char *slash = strrchr(queue[i].remote, '/');
+            c.item = item;
+            snprintf(c.remote, sizeof(c.remote), "%s", queue[i].remote);
+            after_set_name(&c, name[0] ? name : slash ? slash + 1 : c.remote);
+            if (queue[i].state == Q_DONE)
+                snprintf(c.title_id, sizeof(c.title_id), "%s", queue[i].title_id);
+        }
+    }
+    if (ok)
+        after_set(&c);
+    pthread_mutex_unlock(&lock);
+    return ok;
 }
 
 /* ---- Download worker -------------------------------------------------- */
@@ -674,6 +735,19 @@ static int follow_install(stream *s, const char *remote, char *why, size_t whyle
     }
 }
 
+/* Remember what the item in progress installs. */
+static void note_title(const pkg_info *pkg)
+{
+    char id[10];
+    int i;
+    pkg_title_id(pkg, id);
+    pthread_mutex_lock(&lock);
+    i = q_find(dl.id);
+    if (i >= 0 && after_good_title(id))
+        snprintf(queue[i].title_id, sizeof(queue[i].title_id), "%s", id);
+    pthread_mutex_unlock(&lock);
+}
+
 static int install_item(const char *remote, int deferred, char *why, size_t whylen)
 {
     p2f_download_opts opts = { on_progress, NULL, 1, 30000, 0 };
@@ -712,6 +786,7 @@ static int install_item(const char *remote, int deferred, char *why, size_t whyl
         log_line("install %s: %s, %s %s", remote, pkg.content_id, pkg.ps5 ? "PS5" : "PS4",
                  pkg.kind == PKG_GAME ? "game" : pkg.kind == PKG_PATCH ? "update" : "DLC");
         set_status(C_DIM, "Installing: %s", name);
+        note_title(&pkg);
         if (install_start(stream_url(s), &pkg, name, cancelled, why, whylen) != 0) {
             rc = dl.cancel ? P2F_ERR_ABORT : P2F_ERR_IO;
         } else {
@@ -778,6 +853,11 @@ static void *worker(void *arg)
             } else if (rc == P2F_OK) {
                 q->state = Q_DONE;
                 q->done = q->total = dl.prog.bytes_total;
+                after.worked = 1;
+                if (after.what.action == AFTER_ITEM && after.what.item == id) {
+                    snprintf(after.what.title_id, sizeof(after.what.title_id), "%s", q->title_id);
+                    after_save(AFTER_PATH, &after.what);
+                }
             } else if (rc == P2F_ERR_ABORT) {
                 /* Paused from the UI (or resumed again already). */
                 if (q->state == Q_ACTIVE)
@@ -786,6 +866,7 @@ static void *worker(void *arg)
                 q->total = dl.prog.bytes_total;
             } else {
                 q->state = Q_FAILED;
+                after.worked = 1;
                 q->done = dl.prog.bytes_done;
                 q->total = dl.prog.bytes_total;
                 snprintf(q->note, sizeof(q->note), "%s", why);
@@ -823,6 +904,122 @@ static void *worker(void *arg)
         }
     }
     return NULL;
+}
+
+/* ---- When the queue is finished ------------------------------------------ */
+
+/* Nothing is left to do. A paused item is; a failed one is not. */
+static int queue_finished(void)
+{
+    int i;
+    for (i = 0; i < q_count; i++)
+        if (queue[i].state != Q_DONE && queue[i].state != Q_FAILED)
+            return 0;
+    return !dl.active;
+}
+
+static void tell(uint32_t color, const char *text)
+{
+    set_status(color, "%s", text);
+    notify(text);
+    log_line("finished: %s", text);
+}
+
+/* End the app (the UI thread does it). */
+static void close_app(void)
+{
+    pthread_mutex_lock(&lock);
+    after.close = 1;
+    pthread_mutex_unlock(&lock);
+}
+
+static void launch(const after_choice *c)
+{
+    char why[200], msg[500];
+
+    /* The PS4 closes this app for it. */
+    if (power_launch(c->title_id, why, sizeof(why)) != 0) {
+        snprintf(msg, sizeof(msg), "%s was not started: %s", c->name, why);
+        tell(C_ERR, msg);
+        return;
+    }
+    snprintf(msg, sizeof(msg), "Started %s", c->name);
+    set_status(C_OK, "%s", msg);
+    log_line("finished: %s", msg);
+    close_app();
+}
+
+static void do_after(const after_choice *c)
+{
+    char why[200], msg[300];
+    int what = c->action == AFTER_REST ? POWER_REST : c->action == AFTER_OFF ? POWER_OFF : POWER_RESTART;
+
+    log_line("finished: do %d %s", c->action, c->title_id);
+    if (c->action == AFTER_EXIT) {
+        close_app();
+    } else if (c->action == AFTER_APP || c->action == AFTER_ITEM) {
+        launch(c);
+    } else if (power_set(what, why, sizeof(why)) != 0) {
+        snprintf(msg, sizeof(msg), "The PS4 did not %s: %s", what == POWER_REST ? "enter rest mode" :
+                 what == POWER_OFF ? "turn off" : "restart", why);
+        tell(C_ERR, msg);
+    }
+}
+
+/* Waits for the end of the queue. What was chosen happens once. */
+static void *finisher(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        after_choice c;
+        char msg[300], text[200];
+        int go = 0, begin = 0, counting;
+
+        sceKernelUsleep(200000);
+        pthread_mutex_lock(&lock);
+        c = after.what;
+        if (c.action == AFTER_NOTHING || !after.worked || !queue_finished()) {
+            after.at = 0;   /* also when something was added in time */
+        } else if (c.action == AFTER_ITEM && !c.title_id[0]) {
+            after_set(NULL);
+            pthread_mutex_unlock(&lock);
+            snprintf(msg, sizeof(msg), "%s was not installed, so nothing is started", c.name);
+            tell(C_WARN, msg);
+            continue;
+        } else if (!after.at) {
+            after.at = sceKernelGetProcessTime() + AFTER_DELAY * (uint64_t)1000000;
+            begin = 1;
+        } else if (sceKernelGetProcessTime() >= after.at) {
+            after_set(NULL);   /* first: it must not happen again at the next start */
+            go = 1;
+        }
+        counting = after.at != 0;
+        pthread_mutex_unlock(&lock);
+
+        if (counting)
+            sceSystemServicePowerTick();
+        if (begin) {
+            after_sentence(&c, "P2PS", "PS4", text, sizeof(text));
+            snprintf(msg, sizeof(msg), "The queue is finished. %s in %d seconds.", text, AFTER_DELAY);
+            tell(C_DIM, msg);
+        }
+        if (go)
+            do_after(&c);
+    }
+    return NULL;
+}
+
+static void after_restore(void)
+{
+    int i;
+    after_load(AFTER_PATH, &after.what);
+    if (after.what.action != AFTER_ITEM || after.what.title_id[0])
+        return;
+    for (i = 0; i < q_count; i++)
+        if (queue[i].install && strcmp(queue[i].remote, after.what.remote) == 0)
+            after.what.item = queue[i].id;
+    if (!after.what.item)
+        after_set(NULL);
 }
 
 /* ---- Browser ---------------------------------------------------------- */
@@ -968,6 +1165,8 @@ static void install_entry(const char *path, const p2f_entry *e)
 /* ---- Drawing ---------------------------------------------------------- */
 
 #define APP_NAME  "P2PS"
+#define CONSOLE   "PS4"
+#define OWN_TITLE P2PS_TITLE_ID
 #define THIS_PS5  0               /* say so when a package is for the other console */
 
 #define LIST_X    96
@@ -999,6 +1198,9 @@ static struct {
     uint32_t color;               /* of the status */
     int next, pending;
     int64_t space;                /* free on the console; -1 if unknown */
+    after_choice after;           /* what to do when the queue is finished */
+    int after_in;                 /* seconds until that; 0: not yet */
+    int close;
 } scr;
 
 static const char *base_name(const char *path)
@@ -1268,12 +1470,11 @@ static void draw_queue(void)
         gfx_text(LIST_X + 24, ROW_Y + 22, 31, GFX_MEDIUM, C_DIM, "The queue is empty.", 0);
         return;
     }
-    snprintf(buf, sizeof(buf), "%d item%s, %d waiting", snap_n, snap_n == 1 ? "" : "s", scr.pending);
+    if (snap_n > QROWS)
+        snprintf(buf, sizeof(buf), "%d of %d, %d waiting", qsel + 1, snap_n, scr.pending);
+    else
+        snprintf(buf, sizeof(buf), "%d item%s, %d waiting", snap_n, snap_n == 1 ? "" : "s", scr.pending);
     gfx_text(LIST_X + 24, TOP_Y, 27, GFX_MEDIUM, C_DIM, buf, 0);
-    if (snap_n > QROWS) {
-        snprintf(buf, sizeof(buf), "%d of %d", qsel + 1, snap_n);
-        gfx_text_right(LIST_X + LIST_W - 24, TOP_Y, 27, GFX_MEDIUM, C_DIM, buf, 0);
-    }
     for (i = 0; i < QROWS && qtop + i < snap_n; i++) {
         const q_item *q = &snap[qtop + i];
         const meta *m = meta_find(q->remote, q->size);
@@ -1494,6 +1695,198 @@ static void draw_queue_panel(void)
                       "Keep " APP_NAME " open. If you leave, this install starts again from zero.", 2, 1);
 }
 
+/* ---- When the queue is finished ---- */
+
+/* The menu: what to do, and for the last two, what to start. */
+enum { MENU_CLOSED, MENU_AFTER, MENU_APPS, MENU_ITEMS };
+#define MENU_ROWS 8
+#define MENU_W    700
+#define MENU_ROW  62
+
+static struct {
+    int open, sel, top, n;
+    title *apps;
+    int n_apps;             /* -1: the console does not show them */
+    int items[MAX_QUEUE];   /* their ids in the queue */
+} menu;
+
+static void open_menu(int which)
+{
+    int i;
+    menu.open = which;
+    menu.sel = menu.top = menu.n = 0;
+    if (which == MENU_AFTER) {
+        menu.n = AFTER_COUNT;
+        menu.sel = scr.after.action;
+    } else if (which == MENU_APPS) {
+        free(menu.apps);
+        menu.n_apps = titles_read(&menu.apps, OWN_TITLE);
+        menu.n = menu.n_apps > 0 ? menu.n_apps : 0;
+        for (i = 0; i < menu.n && scr.after.action == AFTER_APP; i++)
+            if (strcmp(menu.apps[i].id, scr.after.title_id) == 0)
+                menu.sel = i;
+    } else if (which == MENU_ITEMS) {
+        for (i = 0; i < snap_n; i++) {
+            if (!snap[i].install || snap[i].state == Q_FAILED)
+                continue;
+            if (scr.after.action == AFTER_ITEM && snap[i].id == scr.after.item)
+                menu.sel = menu.n;
+            menu.items[menu.n++] = snap[i].id;
+        }
+    }
+}
+
+static const q_item *by_id(int id)
+{
+    int i;
+    for (i = 0; i < snap_n; i++)
+        if (snap[i].id == id)
+            return &snap[i];
+    return NULL;
+}
+
+/* The name of an item of the queue. Call it between meta_lock and _unlock. */
+static const char *item_name(const q_item *q)
+{
+    static char sub[128];
+    return q ? describe(q->remote, q->size, meta_find(q->remote, q->size), sub, sizeof(sub)) :
+               "No longer in the queue";
+}
+
+static void choose(int action, int item, const char *title_id, const char *name)
+{
+    int rc = queue_after(action, item, title_id, name);
+    if (rc == 0)
+        set_status(C_WARN, "That cannot be started when the queue is finished");
+    menu.open = MENU_CLOSED;
+}
+
+static void menu_buttons(unsigned pressed)
+{
+    if (pressed & (ORBIS_PAD_BUTTON_CIRCLE | ORBIS_PAD_BUTTON_R3)) {
+        open_menu(menu.open == MENU_AFTER || (pressed & ORBIS_PAD_BUTTON_R3) ? MENU_CLOSED : MENU_AFTER);
+        return;
+    }
+    if (menu.n == 0)
+        return;
+    if (pressed & ORBIS_PAD_BUTTON_UP)
+        menu.sel = menu.sel > 0 ? menu.sel - 1 : menu.n - 1;
+    if (pressed & ORBIS_PAD_BUTTON_DOWN)
+        menu.sel = menu.sel < menu.n - 1 ? menu.sel + 1 : 0;
+    if (pressed & ORBIS_PAD_BUTTON_LEFT)
+        menu.sel = menu.sel - MENU_ROWS < 0 ? 0 : menu.sel - MENU_ROWS;
+    if (pressed & ORBIS_PAD_BUTTON_RIGHT)
+        menu.sel = menu.sel + MENU_ROWS >= menu.n ? menu.n - 1 : menu.sel + MENU_ROWS;
+    if (!(pressed & ORBIS_PAD_BUTTON_CROSS))
+        return;
+    if (menu.open == MENU_APPS) {
+        choose(AFTER_APP, 0, menu.apps[menu.sel].id, menu.apps[menu.sel].name);
+    } else if (menu.open == MENU_ITEMS) {
+        char name[160];
+        meta_lock();
+        snprintf(name, sizeof(name), "%s", item_name(by_id(menu.items[menu.sel])));
+        meta_unlock();
+        choose(AFTER_ITEM, menu.items[menu.sel], "", name);
+    } else if (menu.sel == AFTER_APP) {
+        open_menu(MENU_APPS);
+    } else if (menu.sel == AFTER_ITEM) {
+        open_menu(MENU_ITEMS);
+    } else {
+        choose(menu.sel, 0, "", "");
+    }
+}
+
+/* What is chosen, over the queue: the closed menu. */
+static void draw_after(void)
+{
+    char what[200], text[240];
+    int w, right = LIST_X + LIST_W - 20, y = TOP_Y - 6;
+    uint32_t c = scr.after.action == AFTER_NOTHING ? C_DIM : C_TEXT;
+
+    after_label(&scr.after, APP_NAME, what, sizeof(what));
+    snprintf(text, sizeof(text), "When finished: %s", what);
+    w = gfx_text_width(26, GFX_SEMI, text);
+    if (w > 520)
+        w = 520;
+    gfx_line(right - 16, y + 16, right - 9, y + 23, 2.5f, c);
+    gfx_line(right - 9, y + 23, right - 2, y + 16, 2.5f, c);
+    gfx_text(right - 30 - w, y + 4, 26, GFX_SEMI, c, text, w);
+    draw_button(right - 30 - w - 14 - (gfx_text_width(22, GFX_BOLD, "R3") + 22), y + 1, "R3", c);
+}
+
+static void draw_menu(void)
+{
+    static const char *const heads[] = { "", "When the queue is finished", "Start which app?",
+                                         "Start which of these, once it is installed?" };
+    int x = LIST_X + LIST_W - MENU_W, y = TOP_Y + 44, i, rows, h;
+    const char *empty = menu.open == MENU_APPS ?
+        menu.n_apps < 0 ? "The " CONSOLE " does not let " APP_NAME " see its apps." : "No apps were found." :
+        "Nothing in the queue is an install. Only a .pkg that the queue installs can be started.";
+
+    if (menu.sel < menu.top)
+        menu.top = menu.sel;
+    if (menu.sel >= menu.top + MENU_ROWS)
+        menu.top = menu.sel - MENU_ROWS + 1;
+    rows = menu.n < MENU_ROWS ? menu.n : MENU_ROWS;
+    h = 66 + (menu.n ? rows * MENU_ROW : 100) + 14;
+    gfx_round(x - 3, y - 3, MENU_W + 6, h + 6, 21, C_BG);
+    gfx_round(x, y, MENU_W, h, 18, C_RAISED);
+    gfx_text(x + 28, y + 20, 25, GFX_MEDIUM, C_DIM, heads[menu.open], MENU_W - 200);
+    if (menu.n > MENU_ROWS) {
+        char at[32];
+        snprintf(at, sizeof(at), "%d of %d", menu.sel + 1, menu.n);
+        gfx_text_right(x + MENU_W - 28, y + 20, 25, GFX_MEDIUM, C_DIM, at, 0);
+    }
+    y += 66;
+    if (menu.n == 0)
+        gfx_text_wrap(x + 28, y + 6, MENU_W - 56, 27, GFX_MEDIUM, C_TEXT, empty, 2, 1);
+    for (i = menu.top; i < menu.top + rows; i++, y += MENU_ROW) {
+        static const char *const starts[] = { "Launch an app...", "Launch an item of the queue..." };
+        int on = i == menu.sel, now;
+        char text[200];
+        if (menu.open == MENU_AFTER) {
+            after_choice c = scr.after;
+            c.action = i;
+            now = i == scr.after.action;
+            if (i >= AFTER_APP && !now)
+                snprintf(text, sizeof(text), "%s", starts[i - AFTER_APP]);
+            else
+                after_label(&c, APP_NAME, text, sizeof(text));
+        } else if (menu.open == MENU_APPS) {
+            snprintf(text, sizeof(text), "%s", menu.apps[i].name);
+            now = scr.after.action == AFTER_APP && strcmp(menu.apps[i].id, scr.after.title_id) == 0;
+        } else {
+            snprintf(text, sizeof(text), "%s", item_name(by_id(menu.items[i])));
+            now = scr.after.action == AFTER_ITEM && menu.items[i] == scr.after.item;
+        }
+        if (on)
+            gfx_round(x + 12, y, MENU_W - 24, MENU_ROW - 4, 12, C_TEXT);
+        gfx_text(x + 28, y + 11, 29, on ? GFX_SEMI : GFX_MEDIUM, on ? C_BG : C_TEXT, text, MENU_W - 110);
+        if (now) {   /* a tick */
+            gfx_line(x + MENU_W - 58, y + 29, x + MENU_W - 49, y + 38, 3.5f, on ? C_BG : C_OK);
+            gfx_line(x + MENU_W - 49, y + 38, x + MENU_W - 33, y + 20, 3.5f, on ? C_BG : C_OK);
+        }
+    }
+}
+
+/* It is about to happen. */
+static void draw_countdown(void)
+{
+    char what[200], text[240];
+    int w = 1000, h = 330, x = (GFX_W - w) / 2, y = (GFX_H - h) / 2, tw;
+
+    after_sentence(&scr.after, APP_NAME, CONSOLE, what, sizeof(what));
+    snprintf(text, sizeof(text), "%s in %d second%s", what, scr.after_in, scr.after_in == 1 ? "" : "s");
+    gfx_round(x - 4, y - 4, w + 8, h + 8, 28, C_BG);
+    gfx_round(x, y, w, h, 24, C_RAISED);
+    gfx_text(x + 48, y + 44, 28, GFX_MEDIUM, C_DIM, "The queue is finished", 0);
+    gfx_text_wrap(x + 48, y + 88, w - 96, 44, GFX_BOLD, C_TEXT, text, 2, 1);
+    tw = gfx_text_width(28, GFX_SEMI, "Do nothing");
+    gfx_round(x + 48, y + h - 106, 28 + 36 + 14 + tw + 28, 64, 14, C_TEXT);
+    draw_button(x + 76, y + h - 92, "o", C_BG);
+    gfx_text(x + 126, y + h - 91, 28, GFX_SEMI, C_BG, "Do nothing", 0);
+}
+
 /* ---- The whole screen ---- */
 
 /* The transfer in progress, under the file list. */
@@ -1584,14 +1977,29 @@ static void draw_header(void)
 static void draw_footer(void)
 {
     int x = LIST_X;
+    if (scr.after_in > 0) {
+        draw_hint(x, "o", "Do nothing");
+        return;
+    }
+    if (menu.open) {
+        if (menu.n)
+            x = draw_hint(x, "x", "Choose");
+        draw_hint(x, "o", menu.open == MENU_AFTER ? "Close" : "Back");
+        return;
+    }
     if (view == VIEW_FILES) {
+        char what[200], text[240];
         if (cwd[0])
             x = draw_hint(x, "o", "Back");
         if (cwd[0])
             x = draw_hint(x, "t", "Download this whole folder");
         if (scr.active && !scr.install)
             x = draw_hint(x, "s", "Pause the download");
-        draw_hint(x, "OPTIONS", "Refresh");
+        x = draw_hint(x, "OPTIONS", "Refresh");
+        after_label(&scr.after, APP_NAME, what, sizeof(what));
+        snprintf(text, sizeof(text), "When finished: %s", what);
+        x += draw_button(x, 986, "R3", C_TEXT) + 12;
+        gfx_text(x, 988, 26, GFX_MEDIUM, scr.after.action == AFTER_NOTHING ? C_DIM : C_TEXT, text, RIGHT - x);
         return;
     }
     if (snap_n) {
@@ -1663,6 +2071,10 @@ static void draw(void)
     scr.retries = retry_count(&dl.fails, now_s(), cfg_retry_expire);
     scr.expires_in = retry_next_expiry(&dl.fails, now_s(), cfg_retry_expire);
     scr.prog = dl.prog;
+    scr.after = after.what;
+    scr.after_in = after.at > sceKernelGetProcessTime() ?
+                   (int)((after.at - sceKernelGetProcessTime() + 999999) / 1000000) : after.at != 0;
+    scr.close = after.close;
     snap_n = q_count;
     memcpy(snap, queue, (size_t)q_count * sizeof(queue[0]));
     snprintf(scr.name, sizeof(scr.name), "%s", dl.name);
@@ -1706,9 +2118,14 @@ static void draw(void)
         draw_strip();
     } else {
         draw_queue();
+        draw_after();
         draw_queue_panel();
         gfx_text(LIST_X + 24, 936, 24, GFX_MEDIUM, scr.color, scr.status, LIST_W - 48);
     }
+    if (scr.after_in > 0)
+        draw_countdown();
+    else if (menu.open)
+        draw_menu();
     meta_unlock();
     draw_footer();
     gfx_present();
@@ -1799,7 +2216,9 @@ int main(void)
                          "Use https://files.example.com or http://10.0.0.1:8000", NULL);
     }
     q_load();
+    after_restore();
     pthread_create(&th, NULL, worker, NULL);
+    pthread_create(&th, NULL, finisher, NULL);
     meta_start(stream_client, APP_DIR "/covers");
     log_line("app start, server %s", cfg_url);
     load_dir("");
@@ -1819,6 +2238,23 @@ int main(void)
             }
         }
         prev = b;
+
+        if (scr.close)
+            break;
+
+        if (scr.after_in > 0) {
+            menu.open = MENU_CLOSED;
+            if (pressed & ORBIS_PAD_BUTTON_CIRCLE)
+                choose(AFTER_NOTHING, 0, "", "");
+            pressed = 0;
+        } else if (menu.open) {
+            menu_buttons(pressed);
+            pressed = 0;
+        } else if (pressed & ORBIS_PAD_BUTTON_R3) {
+            view = VIEW_QUEUE;
+            open_menu(MENU_AFTER);
+            pressed = 0;
+        }
 
         if (pressed & ORBIS_PAD_BUTTON_R1)
             view = VIEW_QUEUE;
@@ -1919,5 +2355,8 @@ int main(void)
 
         draw();
     }
-    return 0;
+    log_line("app: closed, the queue is finished");
+    sceSystemServiceLoadExec("exit", NULL);
+    for (;;)
+        sceKernelUsleep(1000000);
 }

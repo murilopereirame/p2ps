@@ -20,6 +20,7 @@
  *           Triangle queue this folder   O parent folder
  *           Square pause the current download   Options refresh
  *           R2 install this .pkg (or all in this folder) while it downloads
+ *           L2 choose a mount (shared folder) of the server
  *   Queue:  X pause / resume   Square cancel (remove)   Triangle download next
  *           L2 / R2 move up / down   Options clear finished   O back to files
  */
@@ -41,6 +42,7 @@
 #include "gfx.h"
 #include "install.h"
 #include "meta.h"
+#include "mounts.h"
 #include "p2f.h"
 #include "p2f_platform.h"
 #include "pkg.h"
@@ -53,6 +55,7 @@
 
 #define APP_DIR     "/data/p2f"
 #define CONFIG_PATH APP_DIR "/config.ini"
+#define MOUNT_PATH  APP_DIR "/mount.txt"   /* the one chosen last */
 #define LOG_PATH    APP_DIR "/p2f.log"
 #define QUEUE_PATH  APP_DIR "/queue.txt"
 #define AFTER_PATH  APP_DIR "/after.txt"
@@ -880,24 +883,24 @@ static void *worker(void *arg)
 
         if (rc == P2F_OK) {
             char msg[1100];
-            snprintf(msg, sizeof(msg), "%s: %s", install ? "Installed" : "Downloaded", remote);
+            snprintf(msg, sizeof(msg), "%s: %s", install ? "Installed" : "Downloaded", path_text(remote));
             set_status(C_OK, "%s", msg);
             notify(msg);
             log_line("done %s", remote);
         } else if (rc == INSTALL_LATER) {
-            set_status(C_DIM, "Later, after the games: %s", remote);
+            set_status(C_DIM, "Later, after the games: %s", path_text(remote));
             log_line("later %s", remote);
         } else if (rc == P2F_ERR_ABORT) {
             if (i < 0) {
-                set_status(C_DIM, "Cancelled: %s", remote);
+                set_status(C_DIM, "Cancelled: %s", path_text(remote));
                 log_line("cancelled %s", remote);
             } else {
-                set_status(C_DIM, "%s: %s", state == Q_PAUSED ? "Paused" : "Resuming", remote);
+                set_status(C_DIM, "%s: %s", state == Q_PAUSED ? "Paused" : "Resuming", path_text(remote));
                 log_line("paused %s", remote);
             }
         } else {
             char msg[1300];
-            snprintf(msg, sizeof(msg), "Failed: %s - %s", remote, why);
+            snprintf(msg, sizeof(msg), "Failed: %s - %s", path_text(remote), why);
             set_status(C_ERR, "%s", msg);
             notify(msg);
             log_line("%s", msg);
@@ -1025,7 +1028,7 @@ static void after_restore(void)
 /* ---- Browser ---------------------------------------------------------- */
 
 static p2f_client *ui_client;
-static char cwd[1024];
+static char cwd[1024];            /* "mount://..." in another mount: p2f.h */
 static p2f_entry *entries;
 static size_t n_entries;
 static int sel, top;
@@ -1040,6 +1043,12 @@ static int cmp_entry(const void *a, const void *b)
 }
 
 static void draw(void);
+
+/* Is the first folder of a mount open? */
+static int at_top(void)
+{
+    return !cwd[p2f_mount_len(cwd)];
+}
 
 static void load_dir(const char *path)
 {
@@ -1066,6 +1075,32 @@ static void load_dir(const char *path)
     meta_new_folder();
 }
 
+/* Read the mounts and the open folder again. The first time that the mounts
+ * are known it opens the one to begin with. */
+static void refresh(void)
+{
+    int rc, i, first = mounts_count() == 0 && !cwd[0];
+
+    snprintf(browse_err, sizeof(browse_err), "Loading...");
+    draw();
+    rc = mounts_read(ui_client);
+    /* A server from before mounts still has its files. */
+    if (rc != P2F_OK && rc != P2F_ERR_HTTP && rc != P2F_ERR_PROTO) {
+        snprintf(browse_err, sizeof(browse_err), "%s", p2f_last_error(ui_client));
+        return;
+    }
+    if (first && (i = mounts_first(MOUNT_PATH)) >= 0)
+        snprintf(cwd, sizeof(cwd), "%s", mounts_get(i)->path);
+    load_dir(cwd);
+}
+
+static void open_mount(int i)
+{
+    load_dir(mounts_get(i)->path);
+    if (!browse_err[0])
+        mounts_save(MOUNT_PATH, i);
+}
+
 static void child_path(const char *name, char *out, size_t n)
 {
     if (cwd[0])
@@ -1078,7 +1113,7 @@ static void go_parent(void)
 {
     char parent[1024], *slash;
     char last[256] = "";
-    if (!cwd[0])
+    if (at_top())
         return;
     snprintf(parent, sizeof(parent), "%s", cwd);
     slash = strrchr(parent, '/');
@@ -1148,16 +1183,16 @@ static void install_entry(const char *path, const p2f_entry *e)
         if (!is_pkg(e->name))
             set_status(C_WARN, "Only .pkg files can be installed: %s", e->name);
         else if (queue_push(path, e->size, 1))
-            set_status(C_DIM, "Queued to install: %s", path);
+            set_status(C_DIM, "Queued to install: %s", path_text(path));
         else
             set_status(C_ERR, "The queue is full (%d items)", MAX_QUEUE);
         return;
     }
-    set_status(C_DIM, "Looking for packages in %s...", path);
+    set_status(C_DIM, "Looking for packages in %s...", path_text(path));
     draw();
     n = queue_packages(path, 0);
     if (n == 0)
-        set_status(C_WARN, "No .pkg files in %s", path);
+        set_status(C_WARN, "No .pkg files in %s", path_text(path));
     else if (n > 0)
         set_status(C_DIM, "Queued to install: %d package%s", n, n == 1 ? "" : "s");
 }
@@ -1412,6 +1447,30 @@ static const q_item *in_queue(const char *path)
     return NULL;
 }
 
+/* A menu that is closed: its button, what is chosen and an arrow, at the
+ * right end of the line above the list. Returns the width. */
+static int draw_closed_menu(const char *button, const char *text, int max, uint32_t c)
+{
+    int w = gfx_text_width(26, GFX_SEMI, text), bw = gfx_text_width(22, GFX_BOLD, button) + 22;
+    int right = LIST_X + LIST_W - 20, y = TOP_Y - 6;
+    if (w > max)
+        w = max;
+    gfx_line(right - 16, y + 16, right - 9, y + 23, 2.5f, c);
+    gfx_line(right - 9, y + 23, right - 2, y + 16, 2.5f, c);
+    gfx_text(right - 30 - w, y + 4, 26, GFX_SEMI, c, text, w);
+    draw_button(right - 30 - w - 14 - bw, y + 1, button, c);
+    return 30 + w + 14 + bw;
+}
+
+/* The name of the open mount. */
+static const char *mount_name(void)
+{
+    static char name[80];
+    int i = mounts_find(cwd);
+    snprintf(name, sizeof(name), "%.*s", (int)strcspn(path_text(cwd), "/"), path_text(cwd));
+    return i >= 0 ? mounts_get(i)->name : name;
+}
+
 static void draw_files(void)
 {
     char buf[1100], sub[128], path[1024];
@@ -1420,12 +1479,16 @@ static void draw_files(void)
     /* Where we are: the server, then the folders. */
     {
         const char *host = strstr(cfg_url, "://") ? strstr(cfg_url, "://") + 3 : cfg_url;
+        const char *in = cwd + p2f_mount_len(cwd);
         int w = 0, x = LIST_X + 24;
+        in += *in == '/';
+        if (mounts_count() > 1 || in > path_text(cwd))
+            w = draw_closed_menu("L2", mount_name(), 300, C_TEXT) + 24;
         if (n_entries > ROWS) {
             snprintf(buf, sizeof(buf), "%d of %d", sel + 1, (int)n_entries);
-            w = gfx_text_right(LIST_X + LIST_W - 24, TOP_Y, 27, GFX_MEDIUM, C_DIM, buf, 0) + 24;
+            w += gfx_text_right(LIST_X + LIST_W - 24 - w, TOP_Y, 27, GFX_MEDIUM, C_DIM, buf, 0) + 24;
         }
-        snprintf(buf, sizeof(buf), "%.*s%s%s", (int)strcspn(host, "/"), host, cwd[0] ? " / " : "", cwd);
+        snprintf(buf, sizeof(buf), "%.*s%s%s", (int)strcspn(host, "/"), host, *in ? " / " : "", in);
         /* Too long: keep the end. */
         for (i = 0; gfx_text_width(27, GFX_MEDIUM, buf + i) > LIST_W - 48 - w && strchr(buf + i + 1, '/');)
             i = (int)(strchr(buf + i + 1, '/') - buf);
@@ -1648,7 +1711,7 @@ static void draw_queue_panel(void)
             gfx_text_wrap(x, fact_y + (fact_n + 1) / 2 * 86 + 30, PANEL_W - 72, 28, GFX_SEMI, C_ERR,
                           q->note, 4, 1);
         }
-        gfx_text_wrap(x, 890, PANEL_W - 72, 24, GFX_MEDIUM, C_DIM, q->remote, 2, 1);
+        gfx_text_wrap(x, 890, PANEL_W - 72, 24, GFX_MEDIUM, C_DIM, path_text(q->remote), 2, 1);
         return;
     }
 
@@ -1695,10 +1758,10 @@ static void draw_queue_panel(void)
                       "Keep " APP_NAME " open. If you leave, this install starts again from zero.", 2, 1);
 }
 
-/* ---- When the queue is finished ---- */
+/* ---- The menu: when the queue is finished, and the mounts ---- */
 
-/* The menu: what to do, and for the last two, what to start. */
-enum { MENU_CLOSED, MENU_AFTER, MENU_APPS, MENU_ITEMS };
+/* What to do, and for the last two, what to start; which mount to open. */
+enum { MENU_CLOSED, MENU_AFTER, MENU_APPS, MENU_ITEMS, MENU_MOUNTS };
 #define MENU_ROWS 8
 #define MENU_W    700
 #define MENU_ROW  62
@@ -1725,6 +1788,10 @@ static void open_menu(int which)
         for (i = 0; i < menu.n && scr.after.action == AFTER_APP; i++)
             if (strcmp(menu.apps[i].id, scr.after.title_id) == 0)
                 menu.sel = i;
+    } else if (which == MENU_MOUNTS) {
+        menu.n = mounts_count();
+        i = mounts_find(cwd);
+        menu.sel = i < 0 ? 0 : i;
     } else if (which == MENU_ITEMS) {
         for (i = 0; i < snap_n; i++) {
             if (!snap[i].install || snap[i].state == Q_FAILED)
@@ -1763,6 +1830,10 @@ static void choose(int action, int item, const char *title_id, const char *name)
 
 static void menu_buttons(unsigned pressed)
 {
+    if (menu.open == MENU_MOUNTS && (pressed & (ORBIS_PAD_BUTTON_CIRCLE | ORBIS_PAD_BUTTON_L2 | ORBIS_PAD_BUTTON_R3))) {
+        menu.open = MENU_CLOSED;
+        return;
+    }
     if (pressed & (ORBIS_PAD_BUTTON_CIRCLE | ORBIS_PAD_BUTTON_R3)) {
         open_menu(menu.open == MENU_AFTER || (pressed & ORBIS_PAD_BUTTON_R3) ? MENU_CLOSED : MENU_AFTER);
         return;
@@ -1779,7 +1850,10 @@ static void menu_buttons(unsigned pressed)
         menu.sel = menu.sel + MENU_ROWS >= menu.n ? menu.n - 1 : menu.sel + MENU_ROWS;
     if (!(pressed & ORBIS_PAD_BUTTON_CROSS))
         return;
-    if (menu.open == MENU_APPS) {
+    if (menu.open == MENU_MOUNTS) {
+        menu.open = MENU_CLOSED;
+        open_mount(menu.sel);
+    } else if (menu.open == MENU_APPS) {
         choose(AFTER_APP, 0, menu.apps[menu.sel].id, menu.apps[menu.sel].name);
     } else if (menu.open == MENU_ITEMS) {
         char name[160];
@@ -1800,26 +1874,21 @@ static void menu_buttons(unsigned pressed)
 static void draw_after(void)
 {
     char what[200], text[240];
-    int w, right = LIST_X + LIST_W - 20, y = TOP_Y - 6;
     uint32_t c = scr.after.action == AFTER_NOTHING ? C_DIM : C_TEXT;
 
     after_label(&scr.after, APP_NAME, what, sizeof(what));
     snprintf(text, sizeof(text), "When finished: %s", what);
-    w = gfx_text_width(26, GFX_SEMI, text);
-    if (w > 520)
-        w = 520;
-    gfx_line(right - 16, y + 16, right - 9, y + 23, 2.5f, c);
-    gfx_line(right - 9, y + 23, right - 2, y + 16, 2.5f, c);
-    gfx_text(right - 30 - w, y + 4, 26, GFX_SEMI, c, text, w);
-    draw_button(right - 30 - w - 14 - (gfx_text_width(22, GFX_BOLD, "R3") + 22), y + 1, "R3", c);
+    draw_closed_menu("R3", text, 520, c);
 }
 
 static void draw_menu(void)
 {
     static const char *const heads[] = { "", "When the queue is finished", "Start which app?",
-                                         "Start which of these, once it is installed?" };
+                                         "Start which of these, once it is installed?",
+                                         "Open which mount of the server?" };
     int x = LIST_X + LIST_W - MENU_W, y = TOP_Y + 44, i, rows, h;
-    const char *empty = menu.open == MENU_APPS ?
+    const char *empty = menu.open == MENU_MOUNTS ?
+        "The server did not list any mounts. Options in the file list asks again." : menu.open == MENU_APPS ?
         menu.n_apps < 0 ? "The " CONSOLE " does not let " APP_NAME " see its apps." : "No apps were found." :
         "Nothing in the queue is an install. Only a .pkg that the queue installs can be started.";
 
@@ -1852,6 +1921,9 @@ static void draw_menu(void)
                 snprintf(text, sizeof(text), "%s", starts[i - AFTER_APP]);
             else
                 after_label(&c, APP_NAME, text, sizeof(text));
+        } else if (menu.open == MENU_MOUNTS) {
+            snprintf(text, sizeof(text), "%s", mounts_get(i)->name);
+            now = i == mounts_find(cwd);
         } else if (menu.open == MENU_APPS) {
             snprintf(text, sizeof(text), "%s", menu.apps[i].name);
             now = scr.after.action == AFTER_APP && strcmp(menu.apps[i].id, scr.after.title_id) == 0;
@@ -1984,14 +2056,14 @@ static void draw_footer(void)
     if (menu.open) {
         if (menu.n)
             x = draw_hint(x, "x", "Choose");
-        draw_hint(x, "o", menu.open == MENU_AFTER ? "Close" : "Back");
+        draw_hint(x, "o", menu.open == MENU_AFTER || menu.open == MENU_MOUNTS ? "Close" : "Back");
         return;
     }
     if (view == VIEW_FILES) {
         char what[200], text[240];
-        if (cwd[0])
+        if (!at_top())
             x = draw_hint(x, "o", "Back");
-        if (cwd[0])
+        if (!at_top())
             x = draw_hint(x, "t", "Download this whole folder");
         if (scr.active && !scr.install)
             x = draw_hint(x, "s", "Pause the download");
@@ -2221,7 +2293,7 @@ int main(void)
     pthread_create(&th, NULL, finisher, NULL);
     meta_start(stream_client, APP_DIR "/covers");
     log_line("app start, server %s", cfg_url);
-    load_dir("");
+    refresh();
 
     for (;;) {
         unsigned b = pad_buttons();
@@ -2312,7 +2384,7 @@ int main(void)
                 else if (cfg_auto_install && is_pkg(entries[sel].name))
                     install_entry(p, &entries[sel]);
                 else if (queue_push(p, entries[sel].size, 0))
-                    set_status(C_DIM, "Queued: %s", p);
+                    set_status(C_DIM, "Queued: %s", path_text(p));
                 else
                     set_status(C_ERR, "The queue is full (%d items)", MAX_QUEUE);
             }
@@ -2321,9 +2393,9 @@ int main(void)
                 child_path(entries[sel].name, p, sizeof(p));
                 install_entry(p, &entries[sel]);
             }
-            if ((pressed & ORBIS_PAD_BUTTON_TRIANGLE) && cwd[0]) {
+            if ((pressed & ORBIS_PAD_BUTTON_TRIANGLE) && !at_top()) {
                 if (queue_push(cwd, -1, 0))
-                    set_status(C_DIM, "Queued folder: %s", cwd);
+                    set_status(C_DIM, "Queued folder: %s", path_text(cwd));
                 else
                     set_status(C_ERR, "The queue is full (%d items)", MAX_QUEUE);
             }
@@ -2332,7 +2404,9 @@ int main(void)
             if (pressed & ORBIS_PAD_BUTTON_SQUARE)
                 queue_pause_active();
             if (pressed & ORBIS_PAD_BUTTON_OPTIONS)
-                load_dir(cwd);
+                refresh();
+            if (pressed & ORBIS_PAD_BUTTON_L2)
+                open_menu(MENU_MOUNTS);
         }
 
         /* Speed, sampled every second; keep the console awake. */

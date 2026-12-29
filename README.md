@@ -131,6 +131,7 @@ File list:
 | Square | Pause the current download (the bytes stay on disk). |
 | Options | Refresh the list. |
 | R2 | [Install](#install-while-downloading) the `.pkg` under the cursor while it downloads, or every `.pkg` in the folder under the cursor. |
+| L2 | Choose a [mount](#mounts) of the server. |
 | R1 | Show the queue. |
 | R3 | Choose what to do [when the queue is finished](#when-the-queue-is-finished) (also in the queue). |
 
@@ -151,6 +152,15 @@ The app retries a failed download and resumes each time (see "Retries" below).
 The unfinished queue is kept in `/data/p2f/queue.txt`, so paused and waiting
 items are still there when you start the app again.
 The log is in `/data/p2f/p2f.log`.
+
+### Mounts
+
+If the server shares several folders ("mounts") with your account, the name of
+the open one is at the top right of the file list. L2 opens the menu to
+choose another; the queue can hold items from all of them. P2PS starts in the
+one you chose last (kept in `/data/p2f/mount.txt`), else in the one that the
+server's admin set for you, else in the server's default one. Options reads
+the list of mounts again too.
 
 ### When the queue is finished
 

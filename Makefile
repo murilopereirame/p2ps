@@ -54,7 +54,7 @@ CFLAGS      := --target=x86_64-pc-freebsd12-elf -fPIC -funwind-tables -O2 \
 LDFLAGS     := -m elf_x86_64 -pie --script $(TOOLCHAIN)/link.x --eh-frame-hdr \
                -L$(TOOLCHAIN)/lib $(LIBS) $(TOOLCHAIN)/lib/crt1.o
 
-SRC         := ps4/main.c ps4/after.c ps4/fonts.c ps4/gfx.c ps4/install_ps4.c ps4/meta.c ps4/pkg.c \
+SRC         := ps4/main.c ps4/after.c ps4/fonts.c ps4/gfx.c ps4/install_ps4.c ps4/meta.c ps4/mounts.c ps4/pkg.c \
                ps4/platform_ps4.c ps4/power_ps4.c ps4/retry.c ps4/stream.c ps4/titles.c \
                ps4/video_ps4.c $(WG_SRC)
 OBJS        := $(patsubst %.c,$(BUILD)/%.o,$(SRC))

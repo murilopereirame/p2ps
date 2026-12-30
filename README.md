@@ -103,6 +103,7 @@ addresses outside `AllowedIPs`, a preshared key, a wrong key and a broken
    # dns = 1.1.1.1                       # optional, see "Host names" below
    # wireguard = /data/p2f/wg.conf       # optional, see "WireGuard" below
    # retry_expire = 600                  # optional, see "Retries" below
+   # connections = 4                     # optional, see "Speed" below
    # auto_install = 1                    # optional, see "Install while downloading"
    ```
    Make the token on the server with `node src/server/cli.ts add-token <user> <name>`.
@@ -290,6 +291,14 @@ long download with a failure now and then keeps going; a server that is down
 gives up after a few minutes. The download panel shows `Retries N/8` and when
 the next one expires. Set `retry_expire = 0` to never expire tries (the old
 behaviour: 8 tries in total).
+
+## Speed
+
+A file is downloaded over 4 connections at the same time, because a single
+one often does not fill a long or busy path (or the WireGuard tunnel). Set
+`connections` in `config.ini` to 1 to 16 to change that; each needs 8 MiB of
+memory while a file downloads. More does not help when the download already
+fills your line. Installs while downloading always use 4.
 
 ## Library
 

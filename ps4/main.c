@@ -88,6 +88,7 @@
 static char cfg_url[512], cfg_token[256], cfg_dest[512] = APP_DIR "/downloads";
 static char cfg_ca[512], cfg_dns[64], cfg_wg[512];
 static int cfg_auto_install;
+static int cfg_connections;  /* for one download; 0: the default of p2f-lib */
 static uint64_t cfg_retry_expire = RETRY_EXPIRE_DEFAULT;
 
 static void trim(char *s)
@@ -126,6 +127,9 @@ static int load_config(void)
                   "# Seconds a failed try counts toward the 8-try limit before\n"
                   "# it expires (0 = never expire):\n"
                   "# retry_expire = 600\n"
+                  "# How many connections fetch one file at the same time, 1 to\n"
+                  "# 16. More can be faster on a slow or long path:\n"
+                  "# connections = 4\n"
                   "# X on a .pkg file installs it while it downloads (no .pkg is\n"
                   "# saved). Without this, use R2 for that:\n"
                   "# auto_install = 1\n", f);
@@ -155,6 +159,8 @@ static int load_config(void)
             snprintf(cfg_wg, sizeof(cfg_wg), "%s", eq + 1);
         else if (strcasecmp(line, "auto_install") == 0)
             cfg_auto_install = atoi(eq + 1) != 0;
+        else if (strcasecmp(line, "connections") == 0 && atoi(eq + 1) > 0)
+            cfg_connections = atoi(eq + 1);
         else if (strcasecmp(line, "retry_expire") == 0 && eq[1]) {
             char *end;
             long v = strtol(eq + 1, &end, 10);
@@ -619,6 +625,8 @@ static int download_item(p2f_client *c, const char *remote, char *why, size_t wh
     /* prepare_timeout_ms 0: wait for the server as long as it takes. */
     p2f_download_opts opts = { on_progress, NULL, 1, 30000, 0 };
     int rc, n;
+
+    opts.connections = cfg_connections;
 
     for (;;) {
         rc = p2f_download_path(c, remote, cfg_dest, &opts, NULL, 0);
